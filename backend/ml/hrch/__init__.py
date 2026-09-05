@@ -100,11 +100,13 @@ class HRCHHeightNet(nn.Module):
 
             blk.forward = ckpt_forward
 
-    def _tail(self, fused: torch.Tensor) -> torch.Tensor:
-        """DPTHead tail (projection conv, bin-logit convs, bin expectation) in fp32 for one sample."""
+    def _tail(self, fused: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
+        """Last fusion block + DPTHead tail (projection conv, bin-logit convs, bin expectation) in fp32, one sample.
+        Measured fp32 maxima over 192 GAMUS crops: backbone 39, fusion_blocks.3 1.8e5, project 1.1e5, logits 2e7."""
         h = self.decode_head
         with torch.autocast(device_type=fused.device.type, enabled=False):
-            out = h.project(fused.float())
+            fused = h.fusion_blocks[-1](fused.float(), skip.float())
+            out = h.project(fused)
             logits = h.conv_depth(out)
             bins = torch.linspace(h.min_depth, h.max_depth, h.n_bins, device=fused.device, dtype=torch.float32)
             return bins_expectation(logits, bins, eps=0.1)
@@ -113,11 +115,11 @@ class HRCHHeightNet(nn.Module):
         x = x * self.in_scale + self.in_shift  # ImageNet-normalised -> Maxar-normalised (exact per-channel affine)
         feats = self.backbone(x)
         h = self.decode_head
-        # DPTHead.forward split so the tail runs in fp32: the projection conv reaches ~1e5 and the bin logits ~1e7 on
-        # real imagery, far past fp16's 65504 (-> inf -> inf/inf = NaN under autocast).
+        # DPTHead.forward split so everything from the last fusion block on runs in fp32 (values far past fp16's 65504
+        # -> inf -> inf/inf = NaN under autocast). The backbone and the first three fusion blocks stay in fp16.
         x = h.reassemble_blocks(list(feats))
         x = [h.convs[i](f) for i, f in enumerate(x)]
         fused = h.fusion_blocks[0](x[-1])
-        for i in range(1, len(h.fusion_blocks)):
+        for i in range(1, len(h.fusion_blocks) - 1):
             fused = h.fusion_blocks[i](fused, x[-(i + 1)])
-        return run_fp32_tail(self._tail, fused, self.training) * self.out_scale
+        return run_fp32_tail(self._tail, self.training, fused, x[0]) * self.out_scale

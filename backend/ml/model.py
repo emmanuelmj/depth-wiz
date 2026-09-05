@@ -111,7 +111,7 @@ class HeightNet(nn.Module):
         bb = net.backbone(x)
         feats = list(zip(bb.feature_maps, bb.cls_tokens))
         fused = net.head.forward_features(feats, ph, pw)
-        depth = run_fp32_tail(self._chmv2_tail, fused, self.training)
+        depth = run_fp32_tail(self._chmv2_tail, self.training, fused)
         if depth.shape[-2:] != x.shape[-2:]:
             depth = nn.functional.interpolate(depth[:, None], size=x.shape[-2:], mode="bilinear", align_corners=False)[:, 0]
         return depth
