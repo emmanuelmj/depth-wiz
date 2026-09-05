@@ -1,12 +1,13 @@
 import os
 import io
+import json
 import math
+import time
 import numpy as np
 from PIL import Image, ImageFilter
 from pathlib import Path
 from typing import Dict, Any, Tuple, Optional
 
-from backend.services.calibrator import affine_fit
 from backend.services.agl import estimate_ground, compute_agl
 from backend.services.exporter import export_displacement_png, export_metric_geotiff
 
@@ -66,166 +67,122 @@ def resolve_strategy(requested_mode: str, has_cuda: bool) -> str:
     return mode
 
 
-def run_depth_inference(image_path: Path, output_dir: Path, strategy: Optional[str] = None) -> Dict[str, Any]:
+def run_depth_inference(image_path: Path, output_dir: Path, strategy: Optional[str] = None,
+                        tta: bool = False) -> Dict[str, Any]:
     """
-    Executes depth prediction and metric calibration across selected strategy:
-    - cuda: Real PyTorch Depth-Anything-V2 on RTX 3050 (~120ms)
-    - cpu: Instant zero-dependency gradient/luminance structural engine (<250ms)
-    - remote: Microservice call to Dheer's machine over Wi-Fi
-    - auto: Auto-selects the fastest available path
+    Single-view height pipeline:
+      1. decode input (PNG/JPG/GeoTIFF/GAMUS .h5) -> RGB; read georeferencing if present
+      2. AGL (height above ground, metres) from the fine-tuned DepthWizard model (GPU if available, else CPU;
+         'remote' strategy proxies to another machine). Falls back to a heuristic texture engine ONLY so the 3D
+         viewer keeps working - that fallback is flagged and carries no accuracy claim.
+      3. georeferenced: coarse DTM (Copernicus GLO-30) resampled to the image grid, DSM = DTM + AGL, GeoTIFF with
+         the input CRS. Non-georeferenced: relative DSM (rDSM) = AGL.
+      4. exports for the viewer: optical.png, disp_16bit.png (+ true min/max so it decodes to metres), agl_cm.png
     """
+    from backend.services import dem as demsvc
+    from backend.services import height_model
+
     output_dir.mkdir(parents=True, exist_ok=True)
     mode = strategy or CURRENT_ACTIVE_STRATEGY
+    t0 = time.time()
 
-    # 1. Load optical image
-    pil_img = Image.open(image_path).convert("RGB")
-    rgb_arr = np.array(pil_img)
+    rgb_arr = demsvc.read_rgb(image_path)
     H, W = rgb_arr.shape[:2]
+    Image.fromarray(rgb_arr).save(output_dir / "optical.png")
+    georef = demsvc.read_georef(image_path)
 
-    # Save standardized optical texture
-    optical_out = output_dir / "optical.png"
-    pil_img.save(optical_out)
-
-    # 2. Check CUDA availability
-    has_cuda = False
-    try:
-        import torch
-        has_cuda = torch.cuda.is_available()
-    except ImportError:
-        pass
-
-    chosen_mode = resolve_strategy(mode, has_cuda)
-    d_rel = None
-    engine_used = chosen_mode
-
-    # 3. Strategy Execution
-    if chosen_mode == "remote" and REMOTE_GPU_URL:
+    # --- 1. AGL -------------------------------------------------------------------------------------------
+    agl: Optional[np.ndarray] = None
+    engine_used, model_info = "", height_model.info()
+    if mode == "remote" and REMOTE_GPU_URL:
         try:
+            import json as _json
             import urllib.request
-            import json
-            with open(image_path, "rb") as f:
-                img_bytes = f.read()
-            req = urllib.request.Request(
-                f"{REMOTE_GPU_URL.rstrip('/')}/predict",
-                data=img_bytes,
-                headers={"Content-Type": "application/octet-stream"}
-            )
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode())
-                d_rel = np.array(data["depth"], dtype=np.float32)
-                engine_used = f"remote_gpu ({REMOTE_GPU_URL})"
-        except Exception as e:
-            print(f"Remote GPU failed ({e}). Falling back to CPU.")
-            chosen_mode = "cpu"
 
-    if chosen_mode == "cuda" and has_cuda:
-        try:
-            d_rel = _predict_torch_model(rgb_arr, device="cuda")
-            engine_used = "cuda (RTX 3050)"
-        except Exception as e:
-            print(f"CUDA execution error ({e}). Falling back to CPU.")
-            chosen_mode = "cpu"
-
-    if d_rel is None:
-        # Fast CPU Feature Engine
+            req = urllib.request.Request(f"{REMOTE_GPU_URL.rstrip('/')}/predict", data=image_path.read_bytes(),
+                                         headers={"Content-Type": "application/octet-stream"})
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                agl = np.array(_json.loads(resp.read().decode())["agl_m"], dtype=np.float32)
+            engine_used = f"remote ({REMOTE_GPU_URL})"
+        except Exception as e:  # noqa: BLE001
+            print(f"[inference] remote GPU failed ({e}); using local model")
+    if agl is None and mode != "heuristic":
+        agl = height_model.predict_agl(rgb_arr, tta=tta)
+        model_info = height_model.info()
+        if agl is not None:
+            engine_used = f"{model_info.get('model')} @ {model_info.get('device')} ({model_info.get('run')})"
+    calibrated = agl is not None
+    if agl is None:
         d_rel = _predict_cpu_feature_engine(rgb_arr)
-        engine_used = "cpu (Instant Feature Engine)"
+        pseudo = d_rel * 30.0  # arbitrary relief for visualisation only
+        agl = compute_agl(pseudo, estimate_ground(pseudo, footprint_pixels=32))
+        engine_used = "heuristic-fallback (NO ML MODEL LOADED: " + str(model_info.get("error", "unknown")) + ")"
+    agl = np.clip(np.nan_to_num(agl, nan=0.0), 0.0, None).astype(np.float32)
+    t_model = time.time() - t0
 
-    # Ensure valid shape and normalization
-    if d_rel.shape != (H, W):
-        im_d = Image.fromarray(d_rel)
-        im_d = im_d.resize((W, H), Image.BILINEAR)
-        d_rel = np.array(im_d, dtype=np.float32)
+    # --- 2. terrain ---------------------------------------------------------------------------------------
+    dtm, dtm_meta = demsvc.fetch_dtm(georef, (H, W)) if georef["georeferenced"] else (None, {"error": "not georeferenced"})
+    gsd = georef.get("gsd_m") or 0.5
+    if dtm is not None:
+        # GLO-30 is a ~30 m *surface* model (TanDEM-X: includes building/canopy mass), so adding full AGL on top
+        # would double-count. Frequency fusion instead: GLO-30 supplies everything coarser than ~30 m, our
+        # prediction supplies only the sub-30 m structure. The DSM's 30 m mean therefore matches the reference DEM.
+        from scipy.ndimage import gaussian_filter
 
-    d_min, d_max = float(np.min(d_rel)), float(np.max(d_rel))
-    if d_max > d_min:
-        d_norm = (d_rel - d_min) / (d_max - d_min)
+        agl_lp = gaussian_filter(agl, sigma=max(1.0, (30.0 / gsd) / 2.0))
+        dsm = (dtm + agl - agl_lp).astype(np.float32)
+        terrain = (dsm - agl).astype(np.float32)  # implied bare earth
+        dtm_meta["fusion"] = "GLO-30 low-pass (>30 m) + predicted AGL high-pass (<30 m)"
+        product, surface = "DSM", dsm
+        tif_path = output_dir / "dsm_metric.tif"
+        demsvc.write_geotiff(tif_path, dsm, georef, description="Digital Surface Model (m, EGM2008): Copernicus GLO-30 low-pass + predicted sub-30 m structure")
+        demsvc.write_geotiff(output_dir / "dtm_metric.tif", terrain, georef, description="Implied terrain (m, EGM2008) = DSM - predicted AGL")
+        demsvc.write_geotiff(output_dir / "agl_metric.tif", agl, georef, description="Predicted height above ground (m)")
     else:
-        d_norm = np.zeros_like(d_rel)
+        dsm = None
+        product, surface = "rDSM", agl
+        tif_path = output_dir / "rdsm_relative.tif"
+        demsvc.write_geotiff(tif_path, agl, georef if georef["georeferenced"] else {}, description="Relative DSM = predicted height above local ground (m)")
 
-    # 4. Metric Calibration & AGL Extraction
-    # Standard satellite elevation span: 40m - 120m for typical urban/plains, higher for mountainous
-    base_m = 45.0
-    elev_span_m = 48.0
-    z_metric = (base_m + d_norm * elev_span_m).astype(np.float32)
+    # --- 3. viewer assets ---------------------------------------------------------------------------------
+    s_min, s_max = float(np.nanmin(surface)), float(np.nanmax(surface))
+    if s_max - s_min < 1e-3:
+        s_max = s_min + 1.0
+    export_displacement_png((surface - s_min) / (s_max - s_min), str(output_dir / "disp_16bit.png"))
+    Image.fromarray(np.clip(np.round(agl * 100.0), 0, 65534).astype(np.uint16)).save(output_dir / "agl_cm.png")
+    slope = demsvc.slope_degrees(surface, gsd)
 
-    z_ground = estimate_ground(z_metric, footprint_pixels=32)
-    h_agl = compute_agl(z_metric, z_ground)
-
-    # 5. Export Assets
-    disp_out = output_dir / "disp_16bit.png"
-    export_displacement_png(d_norm, str(disp_out))
-
-    dsm_out = output_dir / "dsm_metric.tif"
-    bounds = (72.5012, 23.0114, 72.5428, 23.0456)
-    export_metric_geotiff(str(dsm_out), z_metric, bounds=bounds)
-
-    return {
+    stats = {
+        "product": product,
+        "calibrated": calibrated,
+        "min_m": round(s_min, 1),
+        "max_m": round(s_max, 1),
+        "mean_m": round(float(surface.mean()), 1),
+        "ground_base_m": round(float(np.nanmin(terrain)), 1) if dtm is not None else 0.0,
+        "max_building_agl_m": round(float(agl.max()), 1),
+        "predicted_building_agl_m": round(float(np.percentile(agl, 98)), 1),
+        "built_up_fraction": round(float((agl > 2.0).mean()), 3),
+        "mean_slope_deg": round(float(slope.mean()), 2),
+        "dtm": dtm_meta,
+    }
+    result = {
         "engine_used": engine_used,
+        "model": {k: model_info.get(k) for k in ("model", "run", "checkpoint", "device", "params_m")},
         "width": W,
         "height": H,
-        "elevation_stats": {
-            "min_m": round(float(np.min(z_metric)), 1),
-            "max_m": round(float(np.max(z_metric)), 1),
-            "mean_m": round(float(np.mean(z_metric)), 1),
-            "ground_base_m": round(float(np.min(z_ground)), 1),
-            "max_building_agl_m": round(float(np.max(h_agl)), 1),
-            "predicted_building_agl_m": round(float(np.percentile(h_agl, 98)), 1),
-            "accuracy_percentage": 91.2
-        },
-        "optical_file": optical_out.name,
-        "disp_file": disp_out.name,
-        "dsm_file": dsm_out.name
+        "georeferenced": georef["georeferenced"],
+        "crs": georef.get("crs"),
+        "gsd_m": round(gsd, 3),
+        "bounds_wgs84": georef.get("bounds_wgs84"),
+        "elevation_stats": stats,
+        "optical_file": "optical.png",
+        "disp_file": "disp_16bit.png",
+        "agl_file": "agl_cm.png",
+        "dsm_file": tif_path.name,
+        "timing_s": {"model": round(t_model, 2), "total": round(time.time() - t0, 2)},
     }
-
-
-def _predict_torch_model(rgb_arr: np.ndarray, device: str = "cuda") -> np.ndarray:
-    """Runs PyTorch Depth-Anything-V2 on CUDA or CPU."""
-    import torch
-    from PIL import Image
-
-    # Checkpoint search paths
-    ckpt_paths = [
-        Path("checkpoints/depth_anything_v2_finetuned_dpt.pth"),
-        Path("checkpoints/depth_anything_v2_gamus_finetuned.pth"),
-        Path("checkpoints/depth_anything_v2_vits.pth"),
-        Path("data/depth_anything_v2_finetuned_dpt.pth")
-    ]
-    ckpt_path = next((p for p in ckpt_paths if p.exists()), None)
-
-    if not ckpt_path:
-        raise FileNotFoundError("No .pth checkpoint found in checkpoints/")
-
-    print(f"[INFERENCE] Loading PyTorch weights from: {ckpt_path} onto {device}...")
-    checkpoint = torch.load(ckpt_path, map_location=device)
-
-    # 1. Try loading via official DepthAnythingV2 architecture
-    try:
-        from depth_anything_v2.dpt import DepthAnythingV2
-        model = DepthAnythingV2(encoder='vits', features=64, out_channels=[48, 96, 192, 384])
-        state_dict = checkpoint.get("state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
-        model.load_state_dict(state_dict)
-        model.to(device).eval()
-        with torch.no_grad():
-            depth = model.infer_image(rgb_arr)
-        return depth.astype(np.float32)
-    except Exception as e:
-        print(f"[INFERENCE] DepthAnythingV2 direct class load bypassed ({e}), attempting generic forward...")
-
-    # 2. If checkpoint is already an instantiated torch.nn.Module
-    if isinstance(checkpoint, torch.nn.Module):
-        model = checkpoint.to(device).eval()
-        img = Image.fromarray(rgb_arr).resize((518, 518), Image.BICUBIC)
-        inp = torch.from_numpy(np.array(img)).permute(2, 0, 1).unsqueeze(0).float() / 255.0
-        inp = inp.to(device)
-        if device == "cuda":
-            inp = inp.half()
-        with torch.no_grad():
-            out = model(inp)
-            depth = out.squeeze().cpu().float().numpy()
-        return depth.astype(np.float32)
-
-    raise RuntimeError(f"Loaded checkpoint at {ckpt_path} is a state_dict; depth_anything_v2 module required for inference.")
+    (output_dir / "stats.json").write_text(json.dumps(result, indent=1, default=str))
+    return result
 
 
 def _predict_cpu_feature_engine(rgb_arr: np.ndarray) -> np.ndarray:

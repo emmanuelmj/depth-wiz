@@ -1,0 +1,39 @@
+{
+ "engine_used": "vitb @ cpu (vitb-v1)",
+ "model": {
+  "model": "vitb",
+  "run": "vitb-v1",
+  "checkpoint": "checkpoints/vitb-v1-best.pt",
+  "device": "cpu",
+  "params_m": 97.5
+ },
+ "width": 1024,
+ "height": 1024,
+ "georeferenced": false,
+ "crs": null,
+ "gsd_m": 0.5,
+ "bounds_wgs84": null,
+ "elevation_stats": {
+  "product": "rDSM",
+  "calibrated": true,
+  "min_m": 0.0,
+  "max_m": 32.6,
+  "mean_m": 10.6,
+  "ground_base_m": 0.0,
+  "max_building_agl_m": 32.6,
+  "predicted_building_agl_m": 30.3,
+  "built_up_fraction": 0.723,
+  "mean_slope_deg": 27.89,
+  "dtm": {
+   "error": "not georeferenced"
+  }
+ },
+ "optical_file": "optical.png",
+ "disp_file": "disp_16bit.png",
+ "agl_file": "agl_cm.png",
+ "dsm_file": "rdsm_relative.tif",
+ "timing_s": {
+  "model": 23.23,
+  "total": 23.74
+ }
+}

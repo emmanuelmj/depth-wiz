@@ -14,8 +14,8 @@ pip install -r backend/requirements.txt
 # 2. Initialize the SQLite database & seed presets
 python backend/db/init_db.py
 
-# 3. Generate initial demo textures (if not already built)
-python backend/utils/generate_mock_textures.py
+# 3. Build the demo scene with the real model (needs a checkpoint in checkpoints/)
+python backend/utils/build_demo_scene.py path/to/DC_03_26_RGB.h5   # or any PNG/JPG/GeoTIFF
 
 # 4. Start the FastAPI backend server
 python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
@@ -39,15 +39,22 @@ npm run dev
 
 ---
 
-### 3. ML Track & Dual Benchmark Run (Google Colab T4)
-We run dual parallel inference/fine-tuning pipelines to select the champion model with the lowest RMSE/MAE:
-1. Open [Google Colab](https://colab.research.google.com).
-2. Upload `notebooks/depth_anything_colab.ipynb`.
-3. Set **Runtime → Change runtime type → T4 GPU**.
-4. Run all cells to execute `Depth-Anything-V2-Small` inference on `DC_03_26_RGB.h5`, apply nadir inversion ($1.0 - d$), and export `disp_16bit.png` and `d_rel.npy`.
-5. Drop exported outputs into `backend/static/demo_data/`.
+### 3. Height model (real metres, no Colab needed)
+The backend runs a fine-tuned single-view height model through `backend/ml` (vendored from the DepthWizard training
+repo, see `scripts/sync_ml.sh`). Put a checkpoint in `checkpoints/` (see `checkpoints/README.md`); it loads lazily on
+the first request, on CUDA if available, else CPU (~25 s per 1024² tile with ViT-B on a 32-core CPU, ~1 s on an RTX 3050).
 
----
+Pipeline per upload (`POST /api/upload`, accepts PNG/JPG/GeoTIFF/GAMUS `.h5`, optional `?tta=true`):
+1. **AGL** - height above ground in metres from the model (sliding 518/512 px windows, Hann-blended).
+2. **Georeferenced GeoTIFF** → Copernicus GLO-30 is fetched for the footprint (public S3, no key), reprojected onto the
+   image grid and fused: GLO-30 supplies everything coarser than 30 m, the model supplies the sub-30 m structure →
+   **DSM GeoTIFF in the input CRS** (`dsm_metric.tif`) plus implied terrain (`dtm_metric.tif`) and `agl_metric.tif`.
+   **Non-georeferenced** → **rDSM** = AGL (`rdsm_relative.tif`).
+3. Viewer assets: `optical.png`, `disp_16bit.png` (decodes to metres with the returned `min_m`/`max_m`), `agl_cm.png`.
+
+`/api/inspect` and `/api/transect` sample those rasters, so elevation / ground / AGL / slope are real values in metres
+(`absolute: false` marks rDSM scenes). `/api/benchmarks` serves the measured held-out GAMUS test results from
+`backend/static/benchmarks/*.json` (produced by the training workflow) - nothing is hardcoded.
 
 ## 📁 Repository Structure
 ```
@@ -57,9 +64,13 @@ depth-wiz/
 │   ├── db/
 │   │   ├── init_db.py           # SQLite schema creation & seed data
 │   │   └── queries.py           # Parameterized SQL query helpers
+│   ├── ml/                      # Vendored model wrappers + sliding-window inference (scripts/sync_ml.sh)
 │   ├── services/
-│   │   ├── calibrator.py        # Affine least-squares & RANSAC calibration
-│   │   ├── agl.py               # Bare-earth morphological filter & AGL height
+│   │   ├── height_model.py      # Checkpoint discovery + lazy model loading + AGL prediction
+│   │   ├── dem.py               # GeoTIFF metadata, Copernicus GLO-30 fetch/reprojection, GeoTIFF export, slope
+│   │   ├── inference.py         # Upload pipeline: AGL -> DSM/rDSM -> viewer assets (+ flagged heuristic fallback)
+│   │   ├── calibrator.py        # Affine least-squares & RANSAC helpers
+│   │   ├── agl.py               # Morphological ground filter (fallback path only)
 │   │   └── exporter.py          # 16-bit PNG & GeoTIFF exporters
 │   ├── static/demo_data/        # 4 Precomputed demo scene bundles
 │   ├── utils/

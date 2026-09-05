@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from pathlib import Path
 
@@ -81,19 +82,29 @@ def init_database(db_path=DB_PATH):
     cur.execute("DELETE FROM scenes WHERE id != 'dc-03-26'")
     cur.execute("DELETE FROM benchmark_metrics WHERE scene_id = 'dc-03-26'")
 
-    # Seed Default Anchor Scene: GAMUS DC_03_26 (LiDAR AGL Ground Truth)
+    # Seed the demo scene: GAMUS tile DC_03_26 (Washington DC, 0.33 m aerial RGB). GAMUS tiles carry no
+    # georeferencing, so this is an rDSM scene (heights relative to local ground). The elevation range is read from
+    # the pipeline's stats.json when the demo bundle has been generated (see backend/utils/build_demo_scene.py).
+    demo_dir = Path(__file__).resolve().parents[1] / "static" / "demo_data" / "dc-03-26"
+    min_m, max_m = 0.0, 42.6
+    try:
+        stats = json.loads((demo_dir / "stats.json").read_text())["elevation_stats"]
+        min_m, max_m = stats["min_m"], stats["max_m"]
+    except Exception:  # noqa: BLE001
+        pass
+    dsm_name = "rdsm_relative.tif" if (demo_dir / "rdsm_relative.tif").exists() else "dsm_metric.tif"
     default_scene = (
         "dc-03-26",
-        "Urban Core (Tile DC_03_26)",
+        "Urban Core (GAMUS tile DC_03_26, Washington DC)",
         "urban",
         "png",
-        1,
-        "EPSG:32643",
-        72.5012, 23.0114, 72.5428, 23.0456,
+        0,
+        None,
+        None, None, None, None,
         "/static/demo_data/dc-03-26/optical.png",
-        "/static/demo_data/dc-03-26/dsm_metric.tif",
+        f"/static/demo_data/dc-03-26/{dsm_name}",
         "/static/demo_data/dc-03-26/disp_16bit.png",
-        45.0, 87.6
+        min_m, max_m
     )
 
     cur.execute("""
@@ -104,17 +115,8 @@ def init_database(db_path=DB_PATH):
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, default_scene)
 
-    # Seed Benchmark Scorecard: Real GAMUS evaluation
-    benchmark = ("dc-03-26", "Urban High-Rise (GAMUS)", 1.56, 1.13, 0.924, "45.0m – 87.6m (AGL: 42.6m)")
-
-    cur.execute("""
-    INSERT OR REPLACE INTO benchmark_metrics
-    (id, scene_id, landscape_type, rmse_m, mae_m, pearson_r, dynamic_range)
-    VALUES (
-        (SELECT id FROM benchmark_metrics WHERE scene_id = ?),
-        ?, ?, ?, ?, ?, ?
-    )
-    """, (benchmark[0], benchmark[0], benchmark[1], benchmark[2], benchmark[3], benchmark[4], benchmark[5]))
+    # Benchmark numbers are no longer seeded here: /api/benchmarks reads the measured evaluation JSON files in
+    # backend/static/benchmarks/ (produced by the training workflow on the held-out GAMUS test split).
 
     conn.commit()
     conn.close()

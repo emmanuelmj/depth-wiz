@@ -8,16 +8,12 @@ export function renderPresets(container, scenes, activeSceneId, onSelectScene) {
     card.setAttribute('data-id', scene.id);
 
     const icon = icons[scene.landscape_type] || '🛰️';
-    const accuracy = scene.elevation_stats?.accuracy_percentage || 90;
 
     card.innerHTML = `
       <div class="preset-icon">${icon}</div>
       <div class="preset-info">
         <div class="preset-name">${scene.name}</div>
-        <div class="preset-sub">${scene.min_elevation_m}m – ${scene.max_elevation_m}m · ${scene.landscape_type.toUpperCase()}</div>
-        <div class="accuracy-track" title="Accuracy: ${accuracy}%">
-          <div class="accuracy-fill" style="width: ${accuracy}%"></div>
-        </div>
+        <div class="preset-sub">${scene.min_elevation_m}m – ${scene.max_elevation_m}m · ${(scene.landscape_type || 'scene').toUpperCase()} · ${scene.is_georeferenced ? 'DSM' : 'rDSM'}</div>
       </div>
     `;
 

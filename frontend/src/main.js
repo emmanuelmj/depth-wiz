@@ -128,6 +128,9 @@ async function loadScene(sceneData) {
     const midLon = ((sceneData.bounds.min_lon + sceneData.bounds.max_lon) / 2).toFixed(4);
     coordEl.innerText = `${midLat}° N, ${midLon}° E`;
     coordEl.className = 'telemetry-value val-cyan';
+  } else if (coordEl) {
+    coordEl.innerText = 'no georeference';
+    coordEl.className = 'telemetry-value';
   }
   if (elevEl && sceneData.elevation_stats) {
     elevEl.innerText = `${sceneData.elevation_stats.max_m} m`;
@@ -158,13 +161,21 @@ async function loadScene(sceneData) {
   const statsPanel = document.getElementById('scene-stats-panel');
   if (statsPanel && sceneData.elevation_stats) {
     const e = sceneData.elevation_stats;
+    const product = e.product === 'DSM' ? 'DSM (absolute, m)' : 'rDSM (relative to local ground, m)';
+    const terrain = e.dtm && !e.dtm.error ? `${e.dtm.source} (${e.dtm.vertical_datum})` : 'none (relative heights)';
+    const engine  = sceneData.engine_used || '—';
+    const calibrated = e.calibrated === false
+      ? '<div class="stat-row"><span class="stat-label">⚠ Heights</span><span class="stat-value">heuristic fallback - no ML model loaded</span></div>'
+      : '';
     statsPanel.innerHTML = `
+      <div class="stat-row"><span class="stat-label">Product</span><span class="stat-value val-cyan">${product}</span></div>
       <div class="stat-row"><span class="stat-label">Ground Base</span><span class="stat-value">${e.ground_base_m} m</span></div>
-      <div class="stat-row"><span class="stat-label">Max AGL (GT)</span><span class="stat-value">${e.max_building_agl_m} m</span></div>
-      <div class="stat-row"><span class="stat-label">Max AGL (Pred)</span><span class="stat-value">${e.predicted_building_agl_m} m</span></div>
-      <div class="stat-row"><span class="stat-label">Accuracy</span><span class="stat-value val-emerald">${e.accuracy_percentage}%</span></div>
-      <div class="stat-row"><span class="stat-label">RMSE</span><span class="stat-value val-cyan">1.56 m</span></div>
-      <div class="stat-row"><span class="stat-label">CRS</span><span class="stat-value">${sceneData.crs || 'EPSG:32643'}</span></div>
+      <div class="stat-row"><span class="stat-label">Max AGL (Pred)</span><span class="stat-value">${e.max_building_agl_m} m</span></div>
+      <div class="stat-row"><span class="stat-label">Built-up</span><span class="stat-value">${e.built_up_fraction !== undefined ? Math.round(e.built_up_fraction * 100) + '%' : '—'}</span></div>
+      <div class="stat-row"><span class="stat-label">Terrain</span><span class="stat-value">${terrain}</span></div>
+      <div class="stat-row"><span class="stat-label">Model</span><span class="stat-value">${engine}</span></div>
+      <div class="stat-row"><span class="stat-label">CRS</span><span class="stat-value">${sceneData.crs || 'none (non-georeferenced)'}</span></div>
+      ${calibrated}
     `;
   }
 }
@@ -295,15 +306,26 @@ function setupUIEvents() {
       const data  = await fetchBenchmarks();
       const tbody = document.getElementById('benchmark-tbody');
       if (tbody && data.stratified_results) {
-        tbody.innerHTML = data.stratified_results.map(row => `
+        const sm = data.summary_metrics;
+        const summaryRow = sm ? `
+          <tr style="font-weight:700;">
+            <td style="color:#FFFFFF;">${sm.best_run} · all test tiles</td>
+            <td>${Math.round(sm.within_3m * 100)}%</td>
+            <td class="metric-pill">${sm.overall_rmse_m} m</td>
+            <td>${sm.overall_mae_m} m</td>
+            <td>${sm.overall_pearson_r}</td>
+          </tr>` : '';
+        tbody.innerHTML = summaryRow + data.stratified_results.map(row => `
           <tr>
-            <td style="color:#FFFFFF;font-weight:600;">${row.landscape_type}</td>
-            <td>${row.dynamic_range}</td>
+            <td style="color:#FFFFFF;font-weight:600;">${row.landscape_type}${row.tiles ? ` <span style="opacity:.6">(${row.tiles} tiles)</span>` : ''}</td>
+            <td>${row.within_3m !== undefined ? Math.round(row.within_3m * 100) + '%' : '—'}</td>
             <td class="metric-pill">${row.rmse_m} m</td>
             <td>${row.mae_m} m</td>
             <td>${row.pearson_r}</td>
           </tr>
         `).join('');
+        const note = document.getElementById('benchmark-note');
+        if (note) note.innerText = `${data.validation_dataset}. ${data.note || ''}`;
       }
       modal.classList.add('open');
     });
