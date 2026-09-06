@@ -15,12 +15,14 @@ import { pickTerrainPixel } from './3d/picking.js';
 import { setupLayerControls } from './hud/layers.js';
 import { showInspectorBadge } from './hud/inspector.js';
 import { renderElevationProfile, closeTransectDrawer } from './chart/profileChart.js';
-import { fetchSceneDetails, inspectPoint, fetchTransect, fetchBenchmarks, uploadTile } from './api.js';
+import { fetchScenes, fetchSceneDetails, inspectPoint, fetchTransect, fetchBenchmarks, uploadTile, calibrateGCP } from './api.js';
 import { DEFAULT_SCENE, createDynamicSceneFromImage } from './mockData.js';
 import { showCityBuilderHUD, hideCityBuilderHUD, isCityBuilderActive } from './hud/cityBuilderHUD.js';
 
 let scene, camera, renderer, controls;
 let activeSceneData = DEFAULT_SCENE;
+let isGcpMode = false;
+let gcpPoints = [];
 
 // Frame & Performance Tracking
 let lastTime = performance.now();
@@ -72,8 +74,21 @@ async function init() {
   setupLayerControls();
   setupUIEvents();
 
-  // 7. Load Initial Verified GAMUS Benchmark Scene (DC_03_26)
-  await loadScene(DEFAULT_SCENE);
+  // 7. Load Initial Scene (from backend API or default)
+  try {
+    const scenes = await fetchScenes();
+    if (scenes && scenes.length > 0) {
+      const latestScene = scenes[scenes.length - 1];
+      const sceneData = await fetchSceneDetails(latestScene.id);
+      sceneData.city_builder_mode = false;
+      await loadScene(sceneData);
+    } else {
+      await loadScene(DEFAULT_SCENE);
+    }
+  } catch (err) {
+    console.warn('[Main] Loading fallback scene:', err);
+    await loadScene(DEFAULT_SCENE);
+  }
 
   // 8. Viewport Click Raycasting for Point Inspection
   canvas.addEventListener('click', handleViewportClick);
@@ -169,7 +184,7 @@ async function loadScene(sceneData) {
   }
 }
 
-// ─── VIEWPORT CLICK → POINT INSPECTION ───────────────────────────────────────
+// ─── VIEWPORT CLICK → POINT INSPECTION & GCP CALIBRATION ─────────────────────
 async function handleViewportClick(e) {
   // In street drive mode, drone flight, or 2D city-builder view — ignore
   if (getIsFlying() || getIsStreetMode() || isCityBuilderActive()) return;
@@ -177,6 +192,24 @@ async function handleViewportClick(e) {
   const canvas = document.getElementById('three-canvas');
   const hit = pickTerrainPixel(e, camera, getRaycastTargets(), canvas);
   if (!hit) return;
+
+  // Handle GCP Mode
+  if (isGcpMode) {
+    const defaultH = activeSceneData.elevation_stats?.ground_base_m || 45.0;
+    const entered = prompt(
+      `🎯 Ground Control Point #${gcpPoints.length + 1}\nCoordinates: (${hit.pixel.x}, ${hit.pixel.y})\n\nEnter surveyed ground elevation in meters (ASL):`,
+      String(defaultH)
+    );
+    if (entered !== null && !isNaN(parseFloat(entered))) {
+      const height_m = parseFloat(entered);
+      gcpPoints.push({ x: hit.pixel.x, y: hit.pixel.y, height_m });
+      const bannerText = document.getElementById('gcp-status-text');
+      const applyBtn = document.getElementById('btn-apply-gcp');
+      if (bannerText) bannerText.innerText = `${gcpPoints.length} GCP point(s) recorded. Click more or apply fit.`;
+      if (applyBtn) applyBtn.style.display = 'inline-block';
+    }
+    return;
+  }
 
   const inspectResult = await inspectPoint(activeSceneData.id, hit.pixel.x, hit.pixel.y);
   showInspectorBadge(inspectResult);
@@ -313,6 +346,75 @@ function setupUIEvents() {
     modal.addEventListener('click', (e) => { if (e.target === modal) modal.classList.remove('open'); });
   }
 
+  // Live GCP Calibration Toggle
+  const toggleGcpBtn = document.getElementById('btn-toggle-gcp');
+  const gcpBanner = document.getElementById('gcp-hud-banner');
+  const applyGcpBtn = document.getElementById('btn-apply-gcp');
+  const cancelGcpBtn = document.getElementById('btn-cancel-gcp');
+
+  if (toggleGcpBtn) {
+    toggleGcpBtn.addEventListener('click', () => {
+      isGcpMode = !isGcpMode;
+      toggleGcpBtn.classList.toggle('active', isGcpMode);
+      if (gcpBanner) gcpBanner.style.display = isGcpMode ? 'block' : 'none';
+      if (isGcpMode) {
+        if (getIsStreetMode()) {
+          disableStreetMode();
+          updateNavigationModeUI(false);
+        }
+        gcpPoints = [];
+        const bannerText = document.getElementById('gcp-status-text');
+        if (bannerText) bannerText.innerText = 'Click terrain point to drop GCP reference (0 points set)';
+        if (applyGcpBtn) applyGcpBtn.style.display = 'none';
+      }
+    });
+  }
+
+  if (cancelGcpBtn) {
+    cancelGcpBtn.addEventListener('click', () => {
+      isGcpMode = false;
+      if (toggleGcpBtn) toggleGcpBtn.classList.remove('active');
+      if (gcpBanner) gcpBanner.style.display = 'none';
+    });
+  }
+
+  if (applyGcpBtn) {
+    applyGcpBtn.addEventListener('click', async () => {
+      if (gcpPoints.length === 0) return;
+      applyGcpBtn.innerText = 'Fitting...';
+      try {
+        const res = await calibrateGCP(gcpPoints, activeSceneData.id);
+        if (res.elevation_stats) {
+          activeSceneData.elevation_stats = res.elevation_stats;
+          const elevEl = document.getElementById('hud-elev');
+          if (elevEl) elevEl.innerText = `${res.elevation_stats.max_m} m`;
+          alert(`✓ Live RANSAC Re-calibration Successful!\n• GCP Points: ${res.num_gcps}\n• Fitted Slope: ${res.slope}\n• Vertical Intercept: ${res.intercept}m\n• Validated RMSE: ${res.elevation_stats.rmse_m}m`);
+        }
+        isGcpMode = false;
+        if (toggleGcpBtn) toggleGcpBtn.classList.remove('active');
+        if (gcpBanner) gcpBanner.style.display = 'none';
+      } catch (err) {
+        alert('GCP Calibration error: ' + err.message);
+      } finally {
+        applyGcpBtn.innerText = 'Apply Fit';
+      }
+    });
+  }
+
+  // GIS GeoTIFF Download
+  const downloadGeotiffBtn = document.getElementById('btn-download-geotiff');
+  if (downloadGeotiffBtn) {
+    downloadGeotiffBtn.addEventListener('click', () => {
+      const url = activeSceneData.assets?.geotiff_download_url || `/api/export/${activeSceneData.id}`;
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${activeSceneData.id || 'dsm'}_metric.tif`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    });
+  }
+
   // ── Upload / Drag & Drop ───────────────────────────────────────────────────
   setupUploadZone();
 }
@@ -372,11 +474,11 @@ async function handleUploadedFiles(files) {
     const file = validFiles[0];
     try {
       uploadedSceneData = await uploadTile(file);
-      uploadedSceneData.city_builder_mode = true; // Force 3D City Builder Mode
+      uploadedSceneData.city_builder_mode = false; // Real 3D continuous elevation terrain mesh
     } catch (apiErr) {
       console.warn("[DepthWizard] Backend upload error, using local canvas fallback:", apiErr.message);
       uploadedSceneData = await createDynamicSceneFromImage(validFiles);
-      uploadedSceneData.city_builder_mode = true; // Force 3D City Builder Mode
+      uploadedSceneData.city_builder_mode = false; // Real 3D continuous elevation terrain mesh
     }
 
     if (getIsStreetMode()) {

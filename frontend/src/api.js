@@ -117,3 +117,16 @@ export async function fetchBenchmarks() {
     return MOCK_BENCHMARKS;
   }
 }
+
+export async function calibrateGCP(points, sceneId = null) {
+  const res = await fetch(`${API_BASE}/api/calibrate/gcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ points, scene_id: sceneId })
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`GCP calibration failed: ${errText}`);
+  }
+  return await res.json();
+}
