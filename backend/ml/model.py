@@ -42,10 +42,29 @@ def patch_multiple(name: str) -> int:
     return 16 if name.startswith(("hrch", "chmv2")) else 14
 
 
-class HeightNet(nn.Module):
-    def __init__(self, name: str = "vits", height_scale: float = 3.0, grad_checkpointing: bool = False):
+class SegHead(nn.Module):
+    """Light land-cover head on the DPT fused features (shared with the height head): 3x3 conv + GN + GELU + 1x1."""
+
+    def __init__(self, in_ch: int, n_classes: int, hidden: int = 128):
         super().__init__()
+        self.net = nn.Sequential(nn.Conv2d(in_ch, hidden, 3, padding=1, bias=False), nn.GroupNorm(16, hidden), nn.GELU(),
+                                 nn.Conv2d(hidden, n_classes, 1))
+
+    def forward(self, fused: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+        return nn.functional.interpolate(self.net(fused), size=size, mode="bilinear", align_corners=False)
+
+
+class HeightNet(nn.Module):
+    """Output: height in metres (B,H,W); with seg_classes > 0 also land-cover logits (B,K,H,W) via forward(x, return_seg=True)."""
+
+    def __init__(self, name: str = "vits", height_scale: float = 3.0, grad_checkpointing: bool = False,
+                 seg_classes: int = 0, model_config: dict | None = None):
+        super().__init__()
+        if model_config is not None and (
+                name != "chmv2" or model_config.get("model_type") != "chmv2" or model_config.get("auto_map")):
+            raise ValueError("Explicit local model configuration is supported only for the built-in CHMv2 architecture")
         self.name = name
+        self.seg_classes = seg_classes
         self.is_hrch = name.startswith("hrch")
         self.is_chmv2 = name == "chmv2"
         if self.is_hrch:
@@ -54,9 +73,12 @@ class HeightNet(nn.Module):
             self.net = HRCHHeightNet(name, pretrained=True, grad_checkpointing=grad_checkpointing)
             self.height_scale = nn.Parameter(torch.tensor(1.0), requires_grad=False)
         elif self.is_chmv2:
-            from transformers import CHMv2ForDepthEstimation
+            from transformers import CHMv2Config, CHMv2ForDepthEstimation
 
-            self.net = CHMv2ForDepthEstimation.from_pretrained(CHMV2_ID)
+            # A full trained checkpoint can supply all weights without fetching
+            # another pretrained model. The caller must load its state strictly.
+            self.net = (CHMv2ForDepthEstimation(CHMv2Config.from_dict(model_config)) if model_config is not None
+                        else CHMv2ForDepthEstimation.from_pretrained(CHMV2_ID))
             # DINOv3 randomly rescales/shifts RoPE coordinates in train mode (up to 2x); that perturbs metric output by
             # metres per forward. Our GSD jitter in the data pipeline is the controlled equivalent, so switch it off.
             for k in ("pos_embed_rescale", "pos_embed_shift", "pos_embed_jitter"):
@@ -80,15 +102,39 @@ class HeightNet(nn.Module):
                 except (ValueError, AttributeError) as e:
                     print(f"gradient checkpointing unavailable: {e}")
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if seg_classes > 0:
+            if self.is_hrch:
+                fused_ch = self.net.decode_head.fusion_blocks[0].project.conv.out_channels
+            elif self.is_chmv2:
+                fused_ch = self.net.config.fusion_hidden_size
+            else:
+                fused_ch = self.net.config.fusion_hidden_size
+            self.seg_head = SegHead(fused_ch, seg_classes)
+
+    def forward(self, x: torch.Tensor, return_seg: bool = False):
+        """Returns height (B,H,W), or (height, seg_logits (B,K,H,W)) when return_seg (requires seg_classes > 0)."""
         if self.is_hrch:
-            return self.net(x)
-        if self.is_chmv2:
-            return self._forward_chmv2(x)
-        out = self.net(pixel_values=x).predicted_depth
+            height, fused = self.net(x, return_fused=True)
+        elif self.is_chmv2:
+            height, fused = self._forward_chmv2(x)
+        else:
+            height, fused = self._forward_dav2(x)
+        if not return_seg:
+            return height
+        assert self.seg_classes > 0, "model was built without a segmentation head"
+        return height, self.seg_head(fused, x.shape[-2:])
+
+    def _forward_dav2(self, x: torch.Tensor):
+        """DepthAnythingForDepthEstimation.forward, split to expose the fused DPT features."""
+        net = self.net
+        ps = net.config.patch_size
+        ph, pw = x.shape[-2] // ps, x.shape[-1] // ps
+        feats = list(net.backbone(x).feature_maps)
+        fused = net.neck(feats, ph, pw)
+        out = net.head(fused, ph, pw)
         if out.shape[-2:] != x.shape[-2:]:
             out = nn.functional.interpolate(out[:, None], size=x.shape[-2:], mode="bilinear", align_corners=False)[:, 0]
-        return out * self.height_scale
+        return out * self.height_scale, fused[-1]
 
     def _chmv2_tail(self, fused: torch.Tensor) -> torch.Tensor:
         """CHMv2UpsampleConvHead + CHMv2FeaturesToDepth (mixlog bins) in fp32 for one sample. Matches HF's
@@ -114,7 +160,7 @@ class HeightNet(nn.Module):
         depth = run_fp32_tail(self._chmv2_tail, self.training, fused)
         if depth.shape[-2:] != x.shape[-2:]:
             depth = nn.functional.interpolate(depth[:, None], size=x.shape[-2:], mode="bilinear", align_corners=False)[:, 0]
-        return depth
+        return depth, fused
 
     @property
     def num_blocks(self) -> int:
@@ -122,15 +168,29 @@ class HeightNet(nn.Module):
             return len(self.net.backbone.blocks)
         return self.net.config.backbone_config.num_hidden_layers
 
+    def freeze_blocks(self, n: int) -> int:
+        """Freeze embeddings + the first n transformer blocks of the backbone (they barely move under LLRD anyway;
+        no backward through them saves ~n/depth of the backbone's backward + activation memory). Returns frozen params."""
+        frozen = 0
+        for name, p in self.named_parameters():
+            if not name.startswith("net.backbone."):
+                continue
+            m = _BLOCK_RE.search(name)
+            if (m is None and n > 0) or (m is not None and int(m.group(1)) < n):
+                p.requires_grad_(False)
+                frozen += p.numel()
+        return frozen
+
     def param_groups(self, lr: float, head_lr_mult: float = 10.0, weight_decay: float = 0.01, llrd: float = 1.0):
         """Backbone vs head LR split, plus optional layer-wise LR decay (block i gets lr * llrd**(depth - 1 - i);
-        embeddings get lr * llrd**depth). No weight decay on norms / biases / embeddings."""
+        embeddings get lr * llrd**depth). No weight decay on norms / biases / embeddings. Covers every trainable
+        parameter of this module (DPT head, bins/scale, segmentation head, ...)."""
         depth = self.num_blocks
         groups: dict[tuple, dict] = {}
-        for n, p in self.net.named_parameters():
+        for n, p in self.named_parameters():
             if not p.requires_grad:
                 continue
-            if n.startswith("backbone."):
+            if n.startswith("net.backbone."):
                 m = _BLOCK_RE.search(n)
                 group_lr = lr * (llrd ** (depth - 1 - int(m.group(1))) if m else llrd**depth)
             else:

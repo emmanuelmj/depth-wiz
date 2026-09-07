@@ -111,7 +111,7 @@ class HRCHHeightNet(nn.Module):
             bins = torch.linspace(h.min_depth, h.max_depth, h.n_bins, device=fused.device, dtype=torch.float32)
             return bins_expectation(logits, bins, eps=0.1)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, return_fused: bool = False):
         x = x * self.in_scale + self.in_shift  # ImageNet-normalised -> Maxar-normalised (exact per-channel affine)
         feats = self.backbone(x)
         h = self.decode_head
@@ -122,4 +122,5 @@ class HRCHHeightNet(nn.Module):
         fused = h.fusion_blocks[0](x[-1])
         for i in range(1, len(h.fusion_blocks) - 1):
             fused = h.fusion_blocks[i](fused, x[-(i + 1)])
-        return run_fp32_tail(self._tail, self.training, fused, x[0]) * self.out_scale
+        height = run_fp32_tail(self._tail, self.training, fused, x[0]) * self.out_scale
+        return (height, fused) if return_fused else height
