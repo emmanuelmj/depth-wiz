@@ -108,7 +108,7 @@ try {
       const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
       await page.goto(`${base}/?view=surface&quality=balanced&dpr=1`, { waitUntil: 'domcontentloaded' });
       await settled(page, 'dc-03-26', 'surface');
-      await page.locator('#upload-form').evaluate((form) => { form.closest('details').open = true; });
+      await page.click('#btn-import-image');
       await page.setInputFiles('#file-input', image);
       assert.equal(await page.locator('#height-file-input').evaluate((field) => field.files.length), 0);
       const responsePromise = page.waitForResponse((response) =>

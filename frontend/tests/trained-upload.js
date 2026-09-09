@@ -26,7 +26,7 @@ try {
     assert.equal(response.status(), 200);
     uploaded = await response.json();
   } else {
-    await page.locator('#upload-form').evaluate((form) => { form.closest('details').open = true; });
+    await page.click('#btn-import-image');
     await page.setInputFiles('#file-input', image);
     assert.equal(await page.locator('#height-file-input').evaluate((input) => input.files.length), 0);
     const responsePromise = page.waitForResponse((response) =>

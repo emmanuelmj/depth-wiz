@@ -16,8 +16,10 @@ metrics and small semantic diagnostics must not be presented as its accuracy.
 The recorded CHMv2 development environment used Python 3.11 and Transformers
 5.16.1. Provision an authorized CHMv2-in3 checkpoint and verify the hashes in
 the [handoff](ANTIGRAVITY_HANDOFF.md#5-model-identity-do-not-confuse-the-checkpoints)
-before starting this profile. Weights and local demo catalogues are not included
-with the serving configuration.
+before starting this profile. The weights, matching configs, licence and
+checksums are available in the experimental
+[CHMv2-in3 model release](https://github.com/emmanuelmj/depth-wiz/releases/tag/model-chmv2-in3-v1).
+Local demo catalogues are not included.
 
 ```powershell
 # 1. Install backend dependencies
@@ -26,10 +28,14 @@ pip install -r backend/requirements.txt
 # 2. Initialize only a NEW SQLite catalogue, never an existing saved demo DB
 # python backend/db/init_db.py
 
+# Download the model bundle into a new directory using authenticated GitHub CLI.
+# Follow checkpoints/serving/MODEL_CARD.md to verify SHA256SUMS before serving.
+gh release download model-chmv2-in3-v1 --repo emmanuelmj/depth-wiz --dir checkpoints/chmv2-in3
+
 # 3. Bind the model and its trained seven-class shared head explicitly
-$env:DEPTHWIZARD_CKPT = (Resolve-Path "checkpoints/chmv2-in3-best.pt").Path
-$env:DEPTHWIZARD_MODEL_CONFIG = (Resolve-Path "checkpoints/serving/chmv2-config.json").Path
-$env:DEPTHWIZARD_JOINT_SEMANTIC_CONFIG = (Resolve-Path "checkpoints/serving/joint-semantic-config.json").Path
+$env:DEPTHWIZARD_CKPT = (Resolve-Path "checkpoints/chmv2-in3/chmv2-in3-best.pt").Path
+$env:DEPTHWIZARD_MODEL_CONFIG = (Resolve-Path "checkpoints/chmv2-in3/chmv2-config.json").Path
+$env:DEPTHWIZARD_JOINT_SEMANTIC_CONFIG = (Resolve-Path "checkpoints/chmv2-in3/joint-semantic-config.json").Path
 $env:DEPTHWIZARD_SEMANTIC_PROVIDER = "joint"
 $env:DEPTHWIZARD_SEMANTIC_ENABLE_INFERENCE = "1"
 $env:DEPTHWIZARD_CPU_THREADS = "4"
@@ -72,6 +78,13 @@ npm run dev
 - The original prediction can be selected explicitly for comparison. Inspection, exports and
   accuracy measurements retain that original source rather than the regularized display surface.
 - Model setup, licensing, exact classes and limitations: [semantic checkpoint guide](checkpoints/semantic/README.md).
+
+The control panel separates **Scene**, **View** and **Analysis**. Import stays
+in the header; layers and navigation are immediately available under View.
+Model details and performance diagnostics are expandable rather than filling
+the default panel. Below 900px, controls open as a dismissible drawer without
+shrinking the viewer. Unknown GSD, estimated geometry and visual-only scaling
+remain labelled.
 
 ---
 

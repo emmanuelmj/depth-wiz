@@ -43,6 +43,7 @@ reports/
 *.bin
 !backend/models/finetuned/pytorch_model.bin
 checkpoints/*.pth
+checkpoints/chmv2-in3/
 backend/cache/
 backend/static/test_output/
 data/optical/

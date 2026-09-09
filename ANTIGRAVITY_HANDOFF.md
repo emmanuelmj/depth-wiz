@@ -159,6 +159,15 @@ and verify its checksum. Do not silently substitute `vits-in2-best.pt`, the
 upstream `backend/models/finetuned/pytorch_model.bin`, or base Hugging Face
 weights when the requested file is missing.
 
+The verified bundle is now available in the private repository's experimental
+[model-chmv2-in3-v1 release](https://github.com/emmanuelmj/depth-wiz/releases/tag/model-chmv2-in3-v1).
+Use `gh release download model-chmv2-in3-v1 --repo emmanuelmj/depth-wiz --dir checkpoints/chmv2-in3`,
+then verify its SHA256SUMS. `checkpoints/serving/MODEL_CARD.md` contains the
+complete bundle setup. The existing paths below remain valid when you supply
+the same verified checkpoint there; alternatively use the downloaded bundle
+paths from the model card. This resolves weight distribution, not dependency
+pinning, demo-data provisioning or the outstanding accuracy evaluation.
+
 ### Licensing
 
 CHMv2/DINOv3 terms are not MIT. The joint configuration's licence field is an

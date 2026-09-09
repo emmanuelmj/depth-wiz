@@ -6,6 +6,21 @@ configuration files are tracked under `serving/`. See the
 [handoff](../ANTIGRAVITY_HANDOFF.md#5-model-identity-do-not-confuse-the-checkpoints)
 for required hashes, licence conditions, setup and evaluation limitations.
 
+The complete experimental bundle is published as
+[model-chmv2-in3-v1](https://github.com/emmanuelmj/depth-wiz/releases/tag/model-chmv2-in3-v1).
+It includes the unchanged checkpoint, both configs, DINOv3 licence, model card
+and SHA256SUMS. Download with authenticated repository access:
+
+```bash
+gh release download model-chmv2-in3-v1 --repo emmanuelmj/depth-wiz --dir checkpoints/chmv2-in3
+(cd checkpoints/chmv2-in3 && sha256sum --check SHA256SUMS)
+```
+
+The downloaded directory is ignored by Git. See
+[the model card](serving/MODEL_CARD.md) for serving that bundle and its explicit
+evaluation limitations. The release does not replace a running model or
+approve its accuracy.
+
 ```
 checkpoints/chmv2-in3-best.pt             # authorized weights, not included
 checkpoints/serving/chmv2-config.json     # explicit local architecture
