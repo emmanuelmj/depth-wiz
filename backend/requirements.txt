@@ -6,6 +6,12 @@ h5py>=3.12.0
 numpy>=2.0.0
 scipy>=1.14.0
 python-multipart>=0.0.20
-# rasterio>=1.4.0  # Optional on Windows: install via gdal wheel if needed
+rasterio>=1.4.0          # GeoTIFF I/O + Copernicus GLO-30 DTM fetch (Linux/macOS wheels bundle GDAL)
+# --- height model (DepthWizard fine-tuned checkpoints) ---
+torch>=2.6               # Restricted semantic checkpoint conversion requires patched weights_only loading
+safetensors>=0.4.5       # Local semantic inference loads tensor-only weights, never pickle
+transformers>=4.45       # Depth Anything V2 / CHMv2 backbones (not needed for hrch-* checkpoints)
+huggingface_hub>=0.25
+# --- optional extras used by map_analyzer.py ---
 ultralytics>=8.0.0
 opencv-python-headless>=4.0.0

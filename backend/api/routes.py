@@ -1,15 +1,19 @@
-import os
 import math
 import json
+import shutil
 import uuid
 import numpy as np
 from pathlib import Path
-from typing import Optional, List, Dict, Any
-from fastapi import APIRouter, HTTPException, UploadFile, File, Query, status
+from typing import Optional
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Query, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from backend.db import queries
+from backend.services.scene_source import DATA_ROOT, finite_number, open_source, read_stats, resolve_asset, scene_row
+from backend.services.uploads import MAX_UPLOAD_BYTES, ingest_aligned_height, validate_optical
+
+UPLOAD_ROOT = DATA_ROOT / "uploads"
 
 router = APIRouter(prefix="/api", tags=["DepthWizard APIs"])
 
@@ -21,7 +25,7 @@ class TransectPoint(BaseModel):
 class TransectRequest(BaseModel):
     start_pixel: TransectPoint
     end_pixel: TransectPoint
-    samples: int = Field(default=100, ge=10, le=500)
+    samples: int = Field(default=100, ge=2, le=1000)
 
 
 @router.get("/health")
@@ -39,75 +43,71 @@ def list_scenes():
     scenes = queries.get_all_scenes()
     result = []
     for s in scenes:
+        metadata, _ = read_stats(s)
+        stats = metadata.get("elevation_stats") or {}
+        units = metadata.get("units", "relative")
+        if "heuristic" in str(metadata.get("engine_used", "")).lower():
+            units = "relative"
+        calibrated = bool(metadata.get("calibrated", stats.get("calibrated", False))) and units == "m"
+        product = metadata.get("product", stats.get("product", "unknown"))
         result.append({
             "id": s["id"],
             "name": s["name"],
             "landscape_type": s["landscape_type"],
             "is_georeferenced": bool(s["is_georeferenced"]),
-            "thumbnail_url": s["optical_path"] or "/static/demo_data/dc-03-26/optical.png",
-            "min_elevation_m": s["min_elevation_m"],
-            "max_elevation_m": s["max_elevation_m"]
+            "thumbnail_url": s["optical_path"],
+            "units": units, "product": product, "calibrated": calibrated and product != "rDSM",
+            "min_elevation_m": s["min_elevation_m"] if units == "m" else None,
+            "max_elevation_m": s["max_elevation_m"] if units == "m" else None
         })
     return result
 
 
 @router.get("/scenes/{scene_id}")
 def get_scene(scene_id: str):
-    s = queries.get_scene_by_id(scene_id)
-    if not s:
-        raise HTTPException(status_code=404, detail=f"Scene '{scene_id}' not found")
-
-    min_m = s["min_elevation_m"] or 0.0
-    max_m = s["max_elevation_m"] or 100.0
-    mean_m = round((min_m + max_m) / 2.0, 1)
-
-    return {
-        "id": s["id"],
-        "name": s["name"],
-        "landscape_type": s["landscape_type"],
-        "is_georeferenced": bool(s["is_georeferenced"]),
-        "crs": s["crs"],
-        "bounds": {
-            "min_lon": s["bbox_min_x"] or 72.5012,
-            "min_lat": s["bbox_min_y"] or 23.0114,
-            "max_lon": s["bbox_max_x"] or 72.5428,
-            "max_lat": s["bbox_max_y"] or 23.0456
-        },
-        "elevation_stats": {
-            "min_m": min_m,
-            "max_m": max_m,
-            "mean_m": mean_m,
-            "ground_base_m": min_m
-        },
-        "assets": {
-            "optical_texture_url": s["optical_path"],
-            "height_map_url": s["height_texture"] or s["optical_path"],
-            "geotiff_download_url": s["dsm_path"]
+    with open_source(scene_id) as source:
+        s, extra = source.row, source.metadata
+        native = {"min": float(source.surface.min()), "max": float(source.surface.max()),
+                  "mean": float(source.surface.mean()), "units": source.source["units"]}
+        stats = dict(extra.get("elevation_stats") or {})
+        stats.update(product=source.source["product"], calibrated=source.source["calibrated"])
+        if source.source["units"] == "m":
+            stats.update(min_m=native["min"], max_m=native["max"], mean_m=native["mean"])
+        else:
+            stats = {key: value for key, value in stats.items() if not key.endswith("_m") and key != "mean_slope_deg"}
+        bounds = extra.get("bounds_wgs84") if source.georef.get("crs") else None
+        return {
+            "id": s["id"], "name": s["name"], "landscape_type": s["landscape_type"],
+            "width": source.width, "height": source.height,
+            "is_georeferenced": bool(source.georef.get("crs")),
+            "crs": source.georef.get("crs"), "gsd_m": source.source["gsd_m"],
+            "product": source.source["product"], "calibrated": source.source["calibrated"],
+            "units": source.source["units"], "source": source.source,
+            "engine_used": extra.get("engine_used"), "model": extra.get("model"), "timing_s": extra.get("timing_s"),
+            "height_encoding": extra.get("height_encoding"), "native_stats": native,
+            "bounds": ({"min_lon": bounds[0], "min_lat": bounds[1], "max_lon": bounds[2], "max_lat": bounds[3]}
+                       if bounds else None),
+            "elevation_stats": stats,
+            "relative_stats": native if source.source["units"] == "relative" else None,
+            "stream_url": f"/api/scenes/{s['id']}/stream",
+            "assets": {"optical_texture_url": s["optical_path"], "height_map_url": s["height_texture"],
+                       "geotiff_download_url": s["dsm_path"], "stream_url": f"/api/scenes/{s['id']}/stream"},
         }
-    }
 
 
-from PIL import Image
 from backend.services.inference import (
     run_depth_inference,
     get_engine_status,
-    set_active_strategy,
-    recalibrate_with_gcp
+    set_active_strategy
 )
-
-class GCPPoint(BaseModel):
-    x: float
-    y: float
-    height_m: float
-
-class GCPRequest(BaseModel):
-    points: List[GCPPoint]
-    scene_id: Optional[str] = None
 
 @router.get("/engine/status")
 def engine_status():
-    """Returns the active hardware compute strategy and available devices."""
-    return get_engine_status()
+    """Active compute strategy, devices, and the loaded height model (loads it on first call)."""
+    from backend.services import height_model, semantic_model
+    height_model.get_model()
+    return {**get_engine_status(), "height_model": height_model.info(),
+            "semantic_provider": semantic_model.configured_provider()}
 
 
 @router.post("/engine/strategy")
@@ -121,317 +121,198 @@ def change_engine_strategy(mode: str = Query(..., description="auto, cuda, cpu, 
 
 
 @router.post("/upload", status_code=status.HTTP_201_CREATED)
-async def upload_tile(file: UploadFile = File(...), strategy: Optional[str] = Query(None)):
-    filename = file.filename
+def upload_tile(file: UploadFile = File(...), height_file: Optional[UploadFile] = File(None),
+                strategy: Optional[str] = Query(None),
+                tta: bool = Query(False, description="8x dihedral test-time augmentation"),
+                height_encoding: Optional[str] = Form(None), height_units: Optional[str] = Form(None),
+                height_scale: Optional[float] = Form(None), height_offset: Optional[float] = Form(None),
+                height_product: str = Form("rDSM"), height_calibrated: bool = Form(False),
+                gsd_m: Optional[float] = Form(None)):
+    filename = Path(file.filename or "input").name[:160]
     ext = Path(filename).suffix.lower()
     if ext not in [".png", ".jpg", ".jpeg", ".tif", ".tiff", ".h5"]:
         raise HTTPException(status_code=400, detail="Unsupported format. Use .png, .jpg, .tif, or .h5")
 
-    scene_id = f"upload-{uuid.uuid4().hex[:8]}"
-    upload_dir = Path("data/uploads") / scene_id
+    if strategy is not None and strategy not in ("auto", "cuda", "cpu", "remote"):
+        raise HTTPException(422, "Unsupported inference strategy")
+    if height_file is None and any(v is not None for v in (height_encoding, height_units, height_scale, height_offset)):
+        raise HTTPException(422, "Height encoding fields require height_file")
+    if gsd_m is not None and (not finite_number(gsd_m, positive=True) or gsd_m > 100_000):
+        raise HTTPException(422, "gsd_m must be finite and positive (at most 100000)")
+    scene_id = f"upload-{uuid.uuid4().hex}"
+    upload_dir = UPLOAD_ROOT / scene_id
     upload_dir.mkdir(parents=True, exist_ok=True)
     saved_path = upload_dir / f"raw_input{ext}"
 
-    content = await file.read()
-    with open(saved_path, "wb") as f:
-        f.write(content)
-
-    # 1. Run automated depth prediction & metric calibration
-    infer_res = run_depth_inference(saved_path, upload_dir, strategy=strategy)
-    stats = infer_res["elevation_stats"]
-
-    is_georeferenced = ext in [".tif", ".tiff"]
-    detected_crs = "EPSG:32643" if is_georeferenced else "EPSG:32643"
-
-    optical_url = f"/data/uploads/{scene_id}/optical.png"
-    height_url = f"/data/uploads/{scene_id}/disp_16bit.png"
-    dsm_url = f"/data/uploads/{scene_id}/dsm_metric.tif"
-
-    # 2. Register into SQLite DB
-    queries.insert_scene({
-        "id": scene_id,
-        "name": f"Satellite Tile ({filename})",
-        "landscape_type": "custom",
-        "file_format": ext.replace(".", ""),
-        "is_georeferenced": 1 if is_georeferenced else 0,
-        "crs": detected_crs,
-        "bbox_min_x": 72.5000,
-        "bbox_min_y": 23.0000,
-        "bbox_max_x": 72.5500,
-        "bbox_max_y": 23.0500,
-        "optical_path": optical_url,
-        "dsm_path": dsm_url,
-        "height_texture": height_url,
-        "min_elevation_m": stats["min_m"],
-        "max_elevation_m": stats["max_m"]
-    })
-
-    return {
-        "id": scene_id,
-        "scene_id": scene_id,
-        "name": f"Satellite Tile ({filename})",
-        "landscape_type": "custom",
-        "is_georeferenced": is_georeferenced,
-        "crs": detected_crs,
-        "engine_used": infer_res["engine_used"],
-        "bounds": {
-            "min_lon": 72.5000, "min_lat": 23.0000,
-            "max_lon": 72.5500, "max_lat": 23.0500
-        },
-        "elevation_stats": stats,
-        "assets": {
-            "optical_texture_url": optical_url,
-            "height_map_url": height_url,
-            "geotiff_download_url": dsm_url
-        }
-    }
+    try:
+        _save_upload(file, saved_path)
+        validate_optical(saved_path)
+        if height_file is not None:
+            height_ext = Path(height_file.filename or "").suffix.lower()
+            if height_ext not in (".png", ".tif", ".tiff"):
+                raise HTTPException(422, "height_file must be PNG16 or float32 TIFF")
+            supplied_path = upload_dir / f"supplied_height{height_ext}"
+            _save_upload(height_file, supplied_path)
+            infer_res = ingest_aligned_height(
+                saved_path, supplied_path, upload_dir, encoding=height_encoding, units=height_units,
+                scale=height_scale, offset=height_offset, gsd_m=gsd_m,
+                product=height_product, calibrated=height_calibrated)
+        else:
+            infer_res = run_depth_inference(saved_path, upload_dir, strategy=strategy, tta=tta, gsd_m=gsd_m)
+        stats = infer_res["elevation_stats"]
+        bounds = infer_res.get("bounds_wgs84")
+        prefix = f"/data/uploads/{scene_id}"
+        queries.insert_scene({
+            "id": scene_id, "name": f"Satellite Tile ({filename})", "landscape_type": "custom",
+            "file_format": ext.lstrip("."), "is_georeferenced": int(bool(infer_res["georeferenced"])),
+            "crs": infer_res.get("crs"), "bbox_min_x": bounds[0] if bounds else None,
+            "bbox_min_y": bounds[1] if bounds else None, "bbox_max_x": bounds[2] if bounds else None,
+            "bbox_max_y": bounds[3] if bounds else None, "optical_path": prefix + "/optical.png",
+            "dsm_path": prefix + "/" + infer_res["dsm_file"] if infer_res.get("dsm_file") else "",
+            "height_texture": prefix + "/disp_16bit.png",
+            "min_elevation_m": stats.get("min_m"), "max_elevation_m": stats.get("max_m"),
+        })
+    except HTTPException:
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        raise
+    except Exception as e:  # noqa: BLE001
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        raise HTTPException(status_code=503, detail=f"Height preparation failed: {type(e).__name__}: {str(e)[:300]}")
+    result = get_scene(scene_id)
+    return {**result, "scene_id": scene_id}
 
 
-def _resolve_local_disk_path(url_path: str) -> Optional[Path]:
-    """Helper to map a served URL path to the physical file on disk."""
-    clean = url_path.lstrip("/")
-    candidates = [
-        Path(clean),
-        Path("backend") / clean,
-        Path(clean.replace("static/", "backend/static/"))
-    ]
-    for c in candidates:
-        if c.exists():
-            return c
-    return None
+def _save_upload(upload: UploadFile, path: Path):
+    size = 0
+    with path.open("wb") as stream:
+        for block in iter(lambda: upload.file.read(256 * 1024), b""):
+            size += len(block)
+            if size > MAX_UPLOAD_BYTES:
+                raise HTTPException(413, "Each upload is limited to 20 MiB")
+            stream.write(block)
+    if not size:
+        raise HTTPException(422, "Uploaded file is empty")
 
 
 @router.get("/inspect/{scene_id}")
-def inspect_point(scene_id: str, x: int = Query(..., ge=0, le=1024), y: int = Query(..., ge=0, le=1024)):
-    scene = queries.get_scene_by_id(scene_id)
-    if not scene:
-        raise HTTPException(status_code=404, detail=f"Scene '{scene_id}' not found")
+def inspect_point(scene_id: str, x: int = Query(..., ge=0), y: int = Query(..., ge=0)):
+    with open_source(scene_id) as source:
+        _validate_pixel(source, x, y)
+        surface, agl, gsd = source.surface, source.agl, source.source["gsd_m"]
+        value = float(surface[y, x])
+        agl_value = float(agl[y, x]) if agl is not None else None
+        ground = value - agl_value if agl_value is not None else None
+        metric = source.source["units"] == "m"
+        absolute = metric and source.source["product"] == "DSM"
+        slope = None
+        if metric and gsd:
+            x0, x1, y0, y1 = max(0, x - 1), min(source.width - 1, x + 1), max(0, y - 1), min(source.height - 1, y + 1)
+            dx = (float(surface[y, x1]) - float(surface[y, x0])) / (x1 - x0) / gsd
+            dy = (float(surface[y1, x]) - float(surface[y0, x])) / (y1 - y0) / gsd
+            slope = math.degrees(math.atan(math.hypot(dx, dy)))
+        coords = None
+        if source.georef.get("crs") and source.georef.get("transform"):
+            from affine import Affine
+            from rasterio.warp import transform
+            gx, gy = Affine(*source.georef["transform"]) * (x + 0.5, y + 0.5)
+            lon, lat = transform(source.georef["crs"], "EPSG:4326", [gx], [gy])
+            coords = {"latitude": lat[0], "longitude": lon[0]}
+        # The legacy annotations table requires metric AGL; don't invent one to satisfy its NOT NULL constraint.
+        if metric and agl_value is not None:
+            queries.save_point_inspection(scene_id, f"Inspection ({x}, {y})", x, y,
+                                          coords["latitude"] if coords else None, coords["longitude"] if coords else None,
+                                          value, agl_value)
+        return {"pixel": {"x": x, "y": y}, "coordinates": coords, "source": source.source,
+                "metrics": {"absolute": absolute, "native_height": value, "surface_height": value, "height_above_ground": agl_value,
+                            "ground_height": ground, "units": source.source["units"],
+                            "surface_elevation_m": value if metric else None,
+                            "absolute_elevation_m": value if absolute else None,
+                            "estimated_ground_level_m": ground if metric else None,
+                            "height_above_ground_m": agl_value if metric else None,
+                            "slope_degrees": slope, "gsd_m": gsd, "unit": "meters" if metric else "relative"}}
 
-    min_elev = scene["min_elevation_m"] or 40.0
-    max_elev = scene["max_elevation_m"] or 180.0
-    elev_range = max_elev - min_elev
 
-    # Real Raster Sampling from 16-bit displacement map
-    relative_height = 0.5
-    disp_path = _resolve_local_disk_path(scene.get("height_texture", ""))
-    if disp_path and disp_path.exists():
-        try:
-            im = Image.open(disp_path)
-            px = min(im.width - 1, max(0, x))
-            py = min(im.height - 1, max(0, y))
-            val = im.getpixel((px, py))
-            if isinstance(val, (tuple, list)):
-                val = val[0]
-            if isinstance(val, (int, float)):
-                if "16" in im.mode or val > 255:
-                    relative_height = float(val) / 65535.0
-                else:
-                    relative_height = float(val) / 255.0
-        except Exception:
-            pass
-
-    absolute_elevation = round(min_elev + relative_height * elev_range, 1)
-    estimated_ground = round(min_elev + 0.1 * elev_range, 1)
-    height_agl = round(max(0.0, absolute_elevation - estimated_ground), 1)
-
-    min_lon = scene["bbox_min_x"] or 72.5012
-    max_lon = scene["bbox_max_x"] or 72.5428
-    min_lat = scene["bbox_min_y"] or 23.0114
-    max_lat = scene["bbox_max_y"] or 23.0456
-
-    calc_lon = round(min_lon + (x / 1024.0) * (max_lon - min_lon), 6)
-    calc_lat = round(max_lat - (y / 1024.0) * (max_lat - min_lat), 6)
-
-    queries.save_point_inspection(
-        scene_id=scene_id,
-        label=f"Inspection ({x}, {y})",
-        x=x, y=y,
-        lat=calc_lat, lon=calc_lon,
-        elev=absolute_elevation,
-        h_agl=height_agl
-    )
-
-    return {
-        "pixel": {"x": x, "y": y},
-        "coordinates": {
-            "latitude": calc_lat,
-            "longitude": calc_lon
-        },
-        "metrics": {
-            "absolute_elevation_m": absolute_elevation,
-            "estimated_ground_level_m": estimated_ground,
-            "height_above_ground_m": height_agl,
-            "slope_degrees": round(abs(math.sin(x * y * 0.0001)) * 4.5, 1),
-            "unit": "meters"
-        }
-    }
+def _validate_pixel(source, x, y):
+    if not (0 <= x < source.width and 0 <= y < source.height):
+        raise HTTPException(400, f"Pixel is outside the {source.width}x{source.height} raster")
 
 
 @router.post("/transect/{scene_id}")
 def generate_transect(scene_id: str, body: TransectRequest):
-    scene = queries.get_scene_by_id(scene_id)
-    if not scene:
-        raise HTTPException(status_code=404, detail=f"Scene '{scene_id}' not found")
-
-    min_elev = scene["min_elevation_m"] or 40.0
-    max_elev = scene["max_elevation_m"] or 180.0
-    elev_range = max_elev - min_elev
-
-    p1 = (body.start_pixel.x, body.start_pixel.y)
-    p2 = (body.end_pixel.x, body.end_pixel.y)
-    pixel_dist = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-    distance_total_m = round(pixel_dist * 1.2, 1)
-
-    disp_img = None
-    disp_path = _resolve_local_disk_path(scene.get("height_texture", ""))
-    if disp_path and disp_path.exists():
-        try:
-            disp_img = Image.open(disp_path)
-        except Exception:
-            pass
-
-    profile = []
-    samples = max(2, body.samples)
-    for i in range(samples):
-        t = i / float(samples - 1)
-        cur_dist = round(t * distance_total_m, 1)
-
-        if disp_img:
-            px = int(min(disp_img.width - 1, max(0, p1[0] + t * (p2[0] - p1[0]))))
-            py = int(min(disp_img.height - 1, max(0, p1[1] + t * (p2[1] - p1[1]))))
-            val = disp_img.getpixel((px, py))
-            if isinstance(val, (tuple, list)):
-                val = val[0]
-            if "16" in disp_img.mode or val > 255:
-                rel = float(val) / 65535.0
-            else:
-                rel = float(val) / 255.0
-            cur_elev = round(min_elev + rel * elev_range, 1)
-        else:
-            wave = 0.5 + 0.35 * math.sin(t * math.pi * 3) + 0.15 * math.sin(t * 18.0)
-            wave = min(1.0, max(0.0, wave))
-            cur_elev = round(min_elev + wave * elev_range, 1)
-
-        profile.append({
-            "distance_m": cur_dist,
-            "dist_m": cur_dist,
-            "elevation_m": cur_elev
-        })
-
-    elevations = [p["elevation_m"] for p in profile] or [min_elev]
-
-
-    try:
-        queries.save_transect_profile(
-            scene_id=scene_id,
-            start_x=p1[0], start_y=p1[1],
-            end_x=p2[0], end_y=p2[1],
-            profile_json=json.dumps(profile)
-        )
-    except Exception:
-        pass
-
-    return {
-        "distance_total_m": distance_total_m,
-        "min_elevation_m": min(elevations),
-        "max_elevation_m": max(elevations),
-        "profile": profile
-    }
-
-
-
-@router.post("/calibrate/gcp")
-def calibrate_gcp(req: GCPRequest):
-    """
-    Sub-10ms in-memory recalibration from user-supplied Ground Control Points (GCPs).
-    Supports single-point vertical datum offset and 2+ point RANSAC least-squares affine fit.
-    """
-    if not req.points:
-        raise HTTPException(status_code=400, detail="At least 1 GCP point is required")
-    pts = [(p.x, p.y) for p in req.points]
-    heights = [p.height_m for p in req.points]
-    try:
-        res = recalibrate_with_gcp(pts, heights)
-        if req.scene_id:
-            stats = res["elevation_stats"]
-            queries.update_scene_elevation(req.scene_id, stats["min_m"], stats["max_m"])
-        return res
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    with open_source(scene_id) as source:
+        x0, y0, x1, y1 = body.start_pixel.x, body.start_pixel.y, body.end_pixel.x, body.end_pixel.y
+        _validate_pixel(source, x0, y0)
+        _validate_pixel(source, x1, y1)
+        xs = np.rint(np.linspace(x0, x1, body.samples)).astype(int)
+        ys = np.rint(np.linspace(y0, y1, body.samples)).astype(int)
+        distances = np.linspace(0, math.hypot(x1 - x0, y1 - y0), body.samples)
+        metric, gsd = source.source["units"] == "m", source.source["gsd_m"]
+        profile = []
+        for x, y, distance in zip(xs, ys, distances):
+            value = float(source.surface[y, x])
+            agl = float(source.agl[y, x]) if source.agl is not None else None
+            profile.append({"distance_px": float(distance), "distance_m": float(distance * gsd) if gsd else None,
+                            "dist_m": float(distance * gsd) if gsd else None, "native_height": value, "surface_height": value,
+                            "elevation_m": value if metric else None, "height_above_ground": agl,
+                            "height_above_ground_m": agl if metric else None,
+                            "ground_m": value - agl if metric and agl is not None else None})
+        elevations = [point["surface_height"] for point in profile]
+        return {"scene_id": scene_id, "absolute": metric and source.source["product"] == "DSM",
+                "source": source.source, "units": source.source["units"], "gsd_m": gsd,
+                "distance_total_px": float(distances[-1]), "distance_total_m": float(distances[-1] * gsd) if gsd else None,
+                "min_height": min(elevations), "max_height": max(elevations),
+                "min_elevation_m": min(elevations) if metric else None,
+                "max_elevation_m": max(elevations) if metric else None, "profile": profile}
 
 
 @router.get("/benchmarks")
 def get_benchmarks():
-    rows = queries.get_benchmarks()
-    stratified = []
-    total_rmse = 0.0
-    total_mae = 0.0
-    total_pearson = 0.0
-
-    for r in rows:
-        stratified.append({
-            "landscape_type": r["landscape_type"],
-            "scene_name": r["scene_name"],
-            "rmse_m": r["rmse_m"],
-            "mae_m": r["mae_m"],
-            "pearson_r": r["pearson_r"],
-            "dynamic_range": r["dynamic_range"] or "N/A"
+    """Measured accuracy of the deployed models on the held-out GAMUS test split (native resolution, sliding-window
+    inference, no TTA), straight from the training workflow's evaluation JSON in backend/static/benchmarks/.
+    Metrics: RMSE / MAE (m), Pearson r, and the fraction of pixels within 1 m / 3 m of the LiDAR-derived truth."""
+    bench_dir = Path(__file__).resolve().parents[1] / "static" / "benchmarks"
+    runs = []
+    for p in sorted(bench_dir.glob("*.json")):
+        try:
+            d = json.loads(p.read_text())
+        except Exception:  # noqa: BLE001
+            continue
+        o = d.get("overall", {})
+        runs.append({
+            "run": p.stem.replace("-eval", "").replace("-test-plain", "").replace("-test-tta", " (TTA)"),
+            "split": d.get("split", "test"),
+            "tiles": o.get("tiles"),
+            "tta": d.get("tta", False),
+            "rmse_m": round(o.get("rmse", 0), 3), "mae_m": round(o.get("mae", 0), 3),
+            "pearson_r": round(o.get("pearson_r", 0), 3),
+            "within_1m": round(o.get("delta1m", 0), 3), "within_3m": round(o.get("delta3m", 0), 3),
+            "stratified_results": [
+                {"landscape_type": {"DC": "Washington DC - dense urban / high-rise", "NYC": "New York - very dense urban",
+                                    "PHL": "Philadelphia - suburban / low-rise"}.get(c, c),
+                 "scene_name": c, "tiles": m.get("tiles"), "rmse_m": round(m["rmse"], 3), "mae_m": round(m["mae"], 3),
+                 "pearson_r": round(m["pearson_r"], 3), "within_3m": round(m.get("delta3m", 0), 3)}
+                for c, m in sorted(d.get("per_city", {}).items())
+            ],
         })
-        total_rmse += r["rmse_m"]
-        total_mae += r["mae_m"]
-        total_pearson += r["pearson_r"]
-
-    # Official GAMUS + Copernicus DEM held-out validation results
-    gamus_validation = [
-        {"setting": "Urban Held-Out (All Cities)", "rmse_m": 4.37, "mae_m": 3.17, "pearson_r": 0.61, "notes": "GAMUS Fine-Tuned Backbone"},
-        {"setting": "Washington DC Urban", "rmse_m": 5.61, "mae_m": 4.25, "pearson_r": 0.65, "notes": "High-density structures"},
-        {"setting": "New York City Urban", "rmse_m": 5.27, "mae_m": 4.00, "pearson_r": 0.53, "notes": "High-rise skyscrapers"},
-        {"setting": "Hilly Terrain (Asheville)", "rmse_m": 3.08, "mae_m": 2.43, "pearson_r": 0.99, "notes": "SRTM 30m baseline dominates"},
-        {"setting": "Forest Canopy", "rmse_m": 8.11, "mae_m": 6.78, "pearson_r": 0.99, "notes": "Canopy partially resolved"},
-        {"setting": "2-Point GCP In-Viewer Refit", "rmse_m": 1.86, "mae_m": 1.32, "pearson_r": 0.65, "notes": "From 3.17m baseline"}
-    ]
-
-    count = max(1, len(rows))
+    runs.sort(key=lambda r: r["rmse_m"])
+    best = runs[0] if runs else None
     return {
-        "validation_dataset": "GAMUS Multi-City Aerial LiDAR + AWS SRTM GLO-30",
-        "evaluated_at": "2026-09-10T12:00:00Z",
-        "summary_metrics": {
-            "overall_rmse_m": 4.37,
-            "overall_mae_m": 3.17,
-            "overall_pearson_r": 0.61
-        },
-        "stratified_results": stratified,
-        "gamus_validation": gamus_validation
+        "validation_dataset": "GAMUS test split (Xiong et al. 2023): 0.33 m aerial RGB vs LiDAR-derived height above ground",
+        "note": "Measured, not tuned on: held-out tiles never seen in training. Native-resolution sliding-window inference.",
+        "summary_metrics": ({"best_run": best["run"], "overall_rmse_m": best["rmse_m"], "overall_mae_m": best["mae_m"],
+                             "overall_pearson_r": best["pearson_r"], "within_3m": best["within_3m"]} if best else None),
+        "runs": runs,
+        "stratified_results": best["stratified_results"] if best else [],
     }
 
 
 @router.get("/export/{scene_id}")
 def export_scene(scene_id: str):
-    scene = queries.get_scene_by_id(scene_id)
-    if not scene:
-        raise HTTPException(status_code=404, detail="Scene not found")
-    # Return placeholder or generated geotiff if exists
-    dsm_path = scene["dsm_path"].lstrip("/")
-    if os.path.exists(dsm_path):
-        return FileResponse(dsm_path, filename=f"{scene_id}_metric.tif", media_type="image/tiff")
-    return {"message": f"Export prepared for {scene_id}", "url": scene["dsm_path"]}
-
-from fastapi import UploadFile, File
-from backend.services.map_analyzer import analyzer
-import shutil
+    scene = scene_row(scene_id)
+    path = resolve_asset(scene["dsm_path"], required=True)
+    return FileResponse(path, filename=f"{scene_id}_surface{path.suffix}",
+                        media_type="image/tiff" if path.suffix.lower() in (".tif", ".tiff") else "application/octet-stream")
 
 @router.post("/analyze-map")
-async def analyze_map(file: UploadFile = File(...)):
-    # Save uploaded file temporarily
-    temp_path = f"backend/static/{file.filename}"
-    with open(temp_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
-    
-    try:
-        data = analyzer.analyze_image(temp_path)
-        return data
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        # We can leave the file for the frontend to use as texture, or clean it up.
-        pass
+def analyze_map(file: UploadFile = File(...)):
+    raise HTTPException(410, "Legacy synthetic city analysis is retired; use scene stream objects.json tiles")

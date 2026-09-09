@@ -1,132 +1,97 @@
-import { MOCK_SCENES, MOCK_BENCHMARKS } from './mockData.js';
+export async function responseError(response) {
+  let detail;
+  try {
+    const body = await response.json();
+    detail = body && typeof body === 'object' ? body.message || body.detail || body.error : response.statusText;
+    if (typeof detail !== 'string') detail = JSON.stringify(detail);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    detail = response.statusText;
+  }
+  return new Error(`HTTP ${response.status}: ${detail || 'Request failed'}`);
+}
 
-const API_BASE = ''; // Uses Vite proxy or relative path
+function waitForRetry(milliseconds, signal) {
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', abort);
+      resolve();
+    }, milliseconds);
+    signal?.addEventListener('abort', abort, { once: true });
+  });
+}
 
-export async function uploadTile(file) {
+export async function fetchSceneAssetResponse(path, signal) {
+  const deadline = performance.now() + 180000;
+  for (;;) {
+    signal?.throwIfAborted();
+    const response = await fetch(path, { signal });
+    const retryAfter = response.headers.get('Retry-After');
+    // Retry only explicitly temporary preparation failures, never broken model configurations.
+    if (response.status !== 503 || retryAfter === null || !/^\d+$/.test(retryAfter)) return response;
+    const delay = Math.max(250, Number(retryAfter) * 1000);
+    if (!Number.isFinite(delay) || performance.now() + delay > deadline) return response;
+    await response.body?.cancel();
+    await waitForRetry(delay, signal);
+  }
+}
+
+async function request(path, options = {}) {
+  const response = await fetch(path, options);
+  if (!response.ok) throw await responseError(response);
+  return response.json();
+}
+
+const scenePath = (sceneId) => `/api/scenes/${encodeURIComponent(sceneId)}`;
+
+export async function uploadTile(file, {
+  heightFile, heightEncoding, heightUnits, heightScale, heightOffset, heightProduct, gsdM, signal,
+} = {}) {
   const formData = new FormData();
   formData.append('file', file);
-  const res = await fetch(`${API_BASE}/api/upload`, {
-    method: 'POST',
-    body: formData
-  });
-  if (!res.ok) {
-    const errorText = await res.text();
-    throw new Error(`Upload failed (HTTP ${res.status}): ${errorText}`);
-  }
-  return await res.json();
-}
-
-export async function fetchScenes() {
-  try {
-    const res = await fetch(`${API_BASE}/api/scenes`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } catch (err) {
-    console.warn('[API] Backend unavailable, using cached mock scenes:', err.message);
-    return MOCK_SCENES;
-  }
-}
-
-export async function fetchSceneDetails(sceneId) {
-  try {
-    const res = await fetch(`${API_BASE}/api/scenes/${sceneId}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } catch (err) {
-    console.warn(`[API] Scene ${sceneId} fetch failed, using mock data:`, err.message);
-    const found = MOCK_SCENES.find(s => s.id === sceneId);
-    return found || MOCK_SCENES[0];
-  }
-}
-
-export async function inspectPoint(sceneId, x, y) {
-  try {
-    const res = await fetch(`${API_BASE}/api/inspect/${sceneId}?x=${x}&y=${y}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } catch (err) {
-    // Client-side mathematical fallback
-    const scene = MOCK_SCENES.find(s => s.id === sceneId) || MOCK_SCENES[0];
-    const minElev = scene.min_elevation_m;
-    const maxElev = scene.max_elevation_m;
-    const normDist = Math.sqrt(Math.pow((x - 512) / 512, 2) + Math.pow((y - 512) / 512, 2));
-    const hRel = Math.max(0.1, 0.85 - 0.4 * normDist + 0.1 * Math.sin(x * 0.05) * Math.cos(y * 0.05));
-    const elev = Number((minElev + hRel * (maxElev - minElev)).toFixed(1));
-    const ground = Number((minElev + 0.08 * (maxElev - minElev)).toFixed(1));
-    const agl = Number(Math.max(0, elev - ground).toFixed(1));
-
-    const lon = Number((scene.bounds.min_lon + (x / 1024) * (scene.bounds.max_lon - scene.bounds.min_lon)).toFixed(6));
-    const lat = Number((scene.bounds.max_lat - (y / 1024) * (scene.bounds.max_lat - scene.bounds.min_lat)).toFixed(6));
-
-    return {
-      pixel: { x, y },
-      coordinates: { latitude: lat, longitude: lon },
-      metrics: {
-        absolute_elevation_m: elev,
-        estimated_ground_level_m: ground,
-        height_above_ground_m: agl,
-        slope_degrees: Number((Math.abs(Math.sin(x * y * 0.001)) * 3.8).toFixed(1)),
-        unit: 'meters'
-      }
-    };
-  }
-}
-
-export async function fetchTransect(sceneId, startPixel, endPixel, samples = 100) {
-  try {
-    const res = await fetch(`${API_BASE}/api/transect/${sceneId}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ start_pixel: startPixel, end_pixel: endPixel, samples })
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } catch (err) {
-    const scene = MOCK_SCENES.find(s => s.id === sceneId) || MOCK_SCENES[0];
-    const minElev = scene.min_elevation_m;
-    const maxElev = scene.max_elevation_m;
-    const span = maxElev - minElev;
-    const distPx = Math.hypot(endPixel.x - startPixel.x, endPixel.y - startPixel.y);
-    const totalM = Number((distPx * 1.2).toFixed(1));
-
-    const profile = [];
-    for (let i = 0; i < samples; i++) {
-      const t = i / (samples - 1);
-      const wave = 0.4 + 0.35 * Math.sin(t * Math.PI * 3) + 0.15 * Math.sin(t * 16);
-      const elev = Number((minElev + Math.min(1, Math.max(0, wave)) * span).toFixed(1));
-      profile.push({ dist_m: Number((t * totalM).toFixed(1)), elevation_m: elev });
+  if (gsdM !== undefined) formData.append('gsd_m', String(gsdM));
+  if (heightFile) {
+    if (!['png16-normalized', 'float32'].includes(heightEncoding)) {
+      throw new Error('Choose the supplied height raster encoding explicitly.');
     }
-
-    const elevs = profile.map(p => p.elevation_m);
-    return {
-      distance_total_m: totalM,
-      min_elevation_m: Math.min(...elevs),
-      max_elevation_m: Math.max(...elevs),
-      profile
-    };
+    if (!['m', 'relative'].includes(heightUnits)) throw new Error('Declare metres or relative height units explicitly.');
+    formData.append('height_file', heightFile);
+    formData.append('height_encoding', heightEncoding);
+    formData.append('height_units', heightUnits);
+    if (heightScale !== undefined) formData.append('height_scale', String(heightScale));
+    if (heightOffset !== undefined) formData.append('height_offset', String(heightOffset));
+    if (heightProduct !== undefined) formData.append('height_product', heightProduct);
   }
+  return request('/api/upload', { method: 'POST', body: formData, signal });
 }
 
-export async function fetchBenchmarks() {
-  try {
-    const res = await fetch(`${API_BASE}/api/benchmarks`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } catch (err) {
-    console.warn('[API] Benchmarks endpoint unavailable, using mock benchmark stats:', err.message);
-    return MOCK_BENCHMARKS;
-  }
+export function fetchScenes({ signal } = {}) {
+  return request('/api/scenes', { signal });
 }
 
-export async function calibrateGCP(points, sceneId = null) {
-  const res = await fetch(`${API_BASE}/api/calibrate/gcp`, {
+export function fetchSceneDetails(sceneId, { signal } = {}) {
+  return request(scenePath(sceneId), { signal });
+}
+
+export function inspectPoint(sceneId, x, y, { signal } = {}) {
+  const query = new URLSearchParams({ x: String(x), y: String(y) });
+  return request(`/api/inspect/${encodeURIComponent(sceneId)}?${query}`, { signal });
+}
+
+export function fetchTransect(sceneId, startPixel, endPixel, samples = 100, { signal } = {}) {
+  return request(`/api/transect/${encodeURIComponent(sceneId)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ points, scene_id: sceneId })
+    body: JSON.stringify({ start_pixel: startPixel, end_pixel: endPixel, samples }),
+    signal,
   });
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`GCP calibration failed: ${errText}`);
-  }
-  return await res.json();
+}
+
+export function fetchBenchmarks({ signal } = {}) {
+  return request('/api/benchmarks', { signal });
 }

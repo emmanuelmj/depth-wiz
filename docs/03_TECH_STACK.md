@@ -11,16 +11,17 @@
 | Database | SQLite 3 (stdlib) | Scene & metric store |
 | Model inference | PyTorch (training) / ONNX Runtime (serving) | Depth foundation model |
 | Frontend runtime | Node.js 24.x + Vite 6.x | Dev server & bundling |
-| 3D engine | Three.js r170+ | WebGL terrain render |
+| 3D engine | Three.js r185 | WebGPU-first streamed terrain, explicit WebGL2 compatibility |
 | 2D charting | Chart.js 4.x | Elevation profile |
 | Styling | Vanilla CSS3 | UI theme |
 
 ## Rationale
 - **FastAPI** over Django/Flask: lighter weight, async-native, auto-generates
   interactive docs at `/docs` for manual endpoint testing.
-- **Three.js** over Unity/CesiumJS: pure JS, runs in-browser at 60 FPS on
-  integrated GPUs with no install; CesiumJS is overkill for fixed
-  1024×1024 local tiles, Unity requires a heavy engine/build step.
+- **Three.js** over Unity/CesiumJS: browser-native rendering with shared TSL
+  materials, GPU height displacement and bounded camera-selected terrain tiles.
+  Performance is measured at a stated resolution/backend, not assumed to be
+  60 FPS on every integrated GPU.
 - **SQLite** over PostgreSQL/PostGIS: single-file, zero server setup, ships
   inside the repo.
 - **Cloud training / local inference:** Model training (Depth-Anything-V2)

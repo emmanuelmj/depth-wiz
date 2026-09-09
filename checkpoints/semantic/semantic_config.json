@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "model": {
+    "id": "odil111/unet-fine-tuned-on-openearthmap",
+    "revision": "8a27bd0d493177a96df1254570150cef9dfeaa9d",
+    "license": "MIT (declared for weights; independent standard U-Net implementation)",
+    "license_verified": true,
+    "mapping_source": "odil-T/Land-Cover-Classification@4280dc485fbc5eb7c6de6c187dd38be675f67281, semantic-segmentation/infer_unet.py",
+    "architecture": "OpenEarthMapUNet"
+  },
+  "class_mapping_verified": true,
+  "class_map": {
+    "0": "unknown",
+    "1": "ground",
+    "2": "vegetation",
+    "3": "ground",
+    "4": "road",
+    "5": "tree",
+    "6": "water",
+    "7": "vegetation",
+    "8": "building"
+  },
+  "expected_id2label": {
+    "0": "background",
+    "1": "bareland",
+    "2": "rangeland",
+    "3": "developed_space",
+    "4": "road",
+    "5": "tree",
+    "6": "water",
+    "7": "agriculture_land",
+    "8": "building"
+  },
+  "confidence_threshold": 0.65,
+  "confidence_kind": "softmax_max",
+  "preprocessing": "rgb255-lanczos4-longest1024-centerpad",
+  "device": "cpu",
+  "weights_file": "openearthmap-unet.safetensors",
+  "weights_sha256": "97a864566a3c99d7d0b58def2dc0aec13fed21179840cf7c751f103358e44ee8"
+}

@@ -15,6 +15,10 @@ build/
 node_modules/
 frontend/node_modules/
 frontend/dist/
+frontend/reports/
+runs/
+reports/
+/references/abxijth-depthwizard/
 .npm
 *.log
 
@@ -35,6 +39,7 @@ frontend/dist/
 *.pth
 *.pt
 *.onnx
+*.safetensors
 *.bin
 !backend/models/finetuned/pytorch_model.bin
 checkpoints/*.pth
@@ -44,7 +49,11 @@ data/optical/
 data/dsm/
 data/cache/
 data/ground_truth/
+data/tree-evaluation/
 data/uploads/*
+data/render-telemetry/
+data/scene-stream/
+data/reconstruction/
 !data/uploads/.gitkeep
 !data/sample/DC_03_26_RGB.h5
 gamus_test_tiles/

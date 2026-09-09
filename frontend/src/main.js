@@ -1,560 +1,1266 @@
-import * as THREE from 'three';
-import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-
-import { initTerrain, updateTerrainScene, getRaycastTargets, setDisplacementMultiplier } from './3d/terrain.js';
-import { toggleFlight, updateFlightLoop, getIsFlying } from './3d/cameraFlight.js';
+import * as THREE from 'three/webgpu';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import {
-  initStreetNavigator,
-  enableStreetMode,
-  disableStreetMode,
-  updateStreetNavigator,
-  getIsStreetMode,
-  getStreetTelemetry
+  initTerrain, updateTerrainScene, updateTerrain, getTerrainState, getTerrainStats,
+  getTerrainBounds, setDisplacementMultiplier, setBuildingDisplay, setTerrainQuality, setFootprintsVisible,
+  setTerrainShadows, cancelTerrainLoad, disposeTerrain,
+  getBuildingBounds, getCrownCandidates, getTerrainHeight, pickTerrainRay,
+} from './3d/terrain.js';
+import { configureFlight, toggleFlight, updateFlightLoop, getIsFlying, getFlightNeedsFrame } from './3d/cameraFlight.js';
+import {
+  initStreetNavigator, enableStreetMode, disableStreetMode, updateStreetNavigator,
+  getIsStreetMode, getStreetNeedsFrame, getStreetTelemetry,
 } from './3d/streetNavigator.js';
-import { pickTerrainPixel } from './3d/picking.js';
+import { pickTerrainPixel, setupTerrainPicking } from './3d/picking.js';
 import { setupLayerControls } from './hud/layers.js';
-import { showInspectorBadge } from './hud/inspector.js';
+import { describeInspection, showInspectorBadge, showInspectorError, hideInspectorBadge } from './hud/inspector.js';
 import { renderElevationProfile, closeTransectDrawer } from './chart/profileChart.js';
-import { fetchScenes, fetchSceneDetails, inspectPoint, fetchTransect, fetchBenchmarks, uploadTile, calibrateGCP } from './api.js';
-import { DEFAULT_SCENE, createDynamicSceneFromImage } from './mockData.js';
-import { showCityBuilderHUD, hideCityBuilderHUD, isCityBuilderActive } from './hud/cityBuilderHUD.js';
+import { fetchSceneDetails, inspectPoint, fetchTransect, fetchBenchmarks, uploadTile } from './api.js';
+import { FrameMetrics, TimestampSampler, RenderTelemetry, diagnosticMessage } from './telemetry.js';
 
-let scene, camera, renderer, controls;
-let activeSceneData = DEFAULT_SCENE;
-let isGcpMode = false;
-let gcpPoints = [];
+const query = new URLSearchParams(location.search);
+const qualityCaps = { low: 1, balanced: 1.5, high: 2 };
+let quality = Object.hasOwn(qualityCaps, query.get('quality')) ? query.get('quality') : 'balanced';
+const requestedDpr = Number(query.get('dpr'));
+const dprOverride = query.has('dpr') && Number.isFinite(requestedDpr) && requestedDpr > 0
+  ? THREE.MathUtils.clamp(requestedDpr, 0.5, 2) : null;
+let pixelRatio = dprOverride ?? Math.min(window.devicePixelRatio || 1, qualityCaps[quality]);
+let continuous = query.get('continuous') === '1';
+let representation = ['surface', 'structured', 'terrain', 'canopy'].includes(query.get('view')) ? query.get('view') :
+  query.get('layer') === 'prediction' ? 'surface' : query.get('layer') === 'canopy' ? 'canopy' : 'terrain';
+let viewNotice = '';
+let scene, camera, renderer, controls, telemetry, timestampSampler, resizeObserver;
+let backend = 'initializing';
+let backendInfo = null;
+let initialized = false;
+let terrainInitialized = false;
+let disposed = false;
+let fatalError = false;
+let appError = null;
+let diagnosticError = null;
+let ready = false;
+let sceneStatus = 'initializing';
+let activeSceneData = null;
+let requestedSceneId = query.get('scene') || 'dc-03-26';
+let source = null;
+let loadGeneration = 0;
+let sceneAbort, inspectAbort, transectAbort, uploadAbort;
+let raf = 0;
+let rendering = false;
+let dirty = true;
+let frameChain = false;
+let lastFrameAt = null;
+let activity = 'loading';
+let layer = ['optical', 'shaded', 'heatmap', 'slope', 'wireframe', 'canopy', 'prediction'].includes(query.get('layer')) ? query.get('layer') : 'optical';
+let relief = 1;
+let buildingHeightFactor = 2;
+let crispBuildings = true;
+let predictionCamera = null;
+let footprints = query.get('boundaries') === '1';
+let shadows = false;
+let setLayer;
+let profileRun = null;
+let diagnosticTimer;
+const metrics = new FrameMetrics();
+const drawingSize = new THREE.Vector2();
+const element = (id) => document.getElementById(id);
+const finite = (value) => typeof value === 'number' && Number.isFinite(value);
+const text = (id, value) => { if (element(id)) element(id).textContent = value; };
+const nativeValue = (value) => finite(value) ? `${Number(value.toFixed(3))} ${source?.units === 'm' ? 'm' : 'relative'}` : 'Unavailable';
 
-// Frame & Performance Tracking
-let lastTime = performance.now();
-let lastFrameTime = performance.now();
-let frames = 0;
-const fpsEl = document.getElementById('hud-fps');
+function showError(error, prefix = '') {
+  appError = `${prefix}${error?.message || error}`;
+  diagnosticError = prefix === 'Rendering stopped: ' ? diagnosticMessage(error) :
+    requestDiagnostic(prefix.replace(/:\s*$/, '') || 'application', error);
+  text('scene-error-message', appError);
+  if (element('scene-error')) element('scene-error').hidden = false;
+}
 
-// ─── INIT ─────────────────────────────────────────────────────────────────────
+function clearError() {
+  appError = null;
+  diagnosticError = null;
+  if (element('scene-error')) element('scene-error').hidden = true;
+}
+
+function logError(scope, error) {
+  const message = ['renderer', 'timestamp-query'].includes(scope)
+    ? diagnosticMessage(error) : requestDiagnostic(scope, error);
+  telemetry?.record('event', { event: 'error', scope, message });
+}
+
+function requestDiagnostic(scope, error) {
+  const status = String(error?.message || error).match(/(?:HTTP\s+|request failed\s*\()(\d{3})/i)?.[1];
+  return `${scope}: ${status ? `HTTP ${status}` : 'request or source processing failed'}`;
+}
+
+function setLoader(visible, message = 'Loading source terrain…') {
+  element('scene-loader')?.classList.toggle('visible', visible);
+  text('scene-loader-message', message);
+}
+
+function handleRenderError(error) {
+  if (disposed || fatalError) return;
+  fatalError = true;
+  ready = false;
+  activity = 'error';
+  if (!initialized) {
+    backend = 'unavailable';
+    text('hud-backend', 'Unavailable');
+    telemetry?.record('session', { backend: 'unavailable', error: diagnosticMessage(error), quality, dpr: pixelRatio });
+  }
+  cancelAnimationFrame(raf);
+  raf = 0;
+  setLoader(false);
+  showError(error, 'Rendering stopped: ');
+  text('render-status', 'Rendering stopped · reload this page to retry');
+  text('btn-retry-scene', 'Reload renderer');
+  if (element('btn-retry-scene')) element('btn-retry-scene').onclick = () => location.reload();
+  logError('renderer', error);
+  cancelProfile('Rendering failed');
+  updateDiagnostics();
+}
+
+function adapterSummary() {
+  if (!renderer.backend.isWebGPUBackend) {
+    return { type: 'unknown', label: 'WebGL2 adapter (hardware/software not identified)' };
+  }
+  const info = renderer.backend.device?.adapterInfo;
+  const description = `${info?.description || ''} ${info?.vendor || ''} ${info?.architecture || ''}`;
+  const software = /swiftshader|llvmpipe|lavapipe|software|swift shader/i.test(description);
+  const vendor = ['Intel', 'NVIDIA', 'AMD', 'Apple', 'Qualcomm', 'ARM', 'Microsoft', 'Google']
+    .find((name) => description.toLowerCase().includes(name.toLowerCase()));
+  return {
+    type: software ? 'software' : info?.isFallbackAdapter ? 'fallback' : vendor ? 'hardware' : 'unknown',
+    label: software ? 'Software adapter (not a physical GPU)' :
+      info?.isFallbackAdapter ? 'Fallback adapter (may be software; hardware not identified)' :
+        vendor ? diagnosticMessage(info?.description || `${vendor} adapter`).slice(0, 160) : 'WebGPU adapter (identity unavailable)',
+  };
+}
+
 async function init() {
-  const canvas = document.getElementById('three-canvas');
-  const width  = canvas.clientWidth;
-  const height = canvas.clientHeight;
-
-  // 1. Three.js Scene & Perspective Camera
-  scene = new THREE.Scene();
-  scene.background = new THREE.Color('#050811');
-
-  camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 1000);
-  camera.position.set(0, 58, 62);
-
-  // 2. High-Performance WebGL Renderer
-  renderer = new THREE.WebGLRenderer({
-    canvas: canvas,
-    antialias: true,
-    powerPreference: 'high-performance'
+  const canvas = element('three-canvas');
+  telemetry = new RenderTelemetry({
+    onStatus: (status) => {
+      text('telemetry-status', `${status.state}${status.queued ? ` · ${status.queued} queued` : ''}${status.dropped ? ` · ${status.dropped} dropped` : ''}`);
+      text('telemetry-detail', status.lastError ? `${status.lastError}; retrying with a bounded queue.` : 'Local rendering diagnostics only; no browsing/device fingerprint data.');
+      element('telemetry-status')?.classList.toggle('error-text', status.state === 'retrying');
+    },
   });
-  renderer.setSize(width, height);
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-  renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-
-  // 3. Orbit Controls (for Aerial Satellite Mode)
+  telemetry.start(getTelemetrySample);
+  setLoader(true, 'Initializing WebGPU (with labelled WebGL2 fallback)…');
+  scene = new THREE.Scene();
+  camera = new THREE.PerspectiveCamera(45, 1, 0.05, 2000);
+  renderer = new THREE.WebGPURenderer({
+    canvas,
+    antialias: false,
+    powerPreference: 'high-performance',
+    trackTimestamp: true,
+    forceWebGL: query.get('backend') === 'webgl',
+  });
+  renderer.info.autoReset = false;
+  let fallbackReason = query.get('backend') === 'webgl' ? 'Explicit compatibility selection (?backend=webgl).' : null;
+  // r185 exposes the initialization error only to its fallback callback.
+  const fallback = renderer._getFallback;
+  if (fallback) renderer._getFallback = (error) => {
+    fallbackReason = diagnosticMessage(`WebGPU initialization failed: ${error?.message || error}`);
+    return fallback(error);
+  };
+  const originalDeviceLost = renderer.onDeviceLost.bind(renderer);
+  renderer.onDeviceLost = (info) => {
+    originalDeviceLost(info);
+    handleRenderError(new Error(`${info.api || 'GPU'} device lost: ${info.message || info.reason || 'Unknown reason'}`));
+  };
+  renderer.onError = (info) => handleRenderError(new Error(`${info.api || 'Renderer'} ${info.type || 'error'}: ${info.message || 'Uncaptured rendering error'}`));
+  await renderer.init();
+  backend = renderer.backend.isWebGPUBackend ? 'webgpu' : 'webgl';
+  backendInfo = {
+    api: backend === 'webgpu' ? 'WebGPU' : 'WebGL2',
+    fallbackReason: backend === 'webgl' ? fallbackReason || 'WebGPU adapter/device initialization was unavailable.' : null,
+    adapter: adapterSummary(),
+  };
+  text('hud-backend', backendInfo.api);
+  text('backend-detail', [backendInfo.adapter.label, backendInfo.fallbackReason].filter(Boolean).join(' · '));
   controls = new OrbitControls(camera, canvas);
   controls.enableDamping = true;
-  controls.dampingFactor = 0.05;
-  controls.maxPolarAngle = Math.PI / 2.45; // ~73 degrees max tilt
-  controls.minDistance = 15;
-  controls.maxDistance = 220;
-
-  // 4. Initialize Terrain (Flat ground + Volumetric 3D Buildings)
-  initTerrain(scene);
-
-  // 5. Initialize First-Person WASD Street Navigation
-  initStreetNavigator(camera, controls, canvas, (isStreet) => {
-    updateNavigationModeUI(isStreet);
+  controls.dampingFactor = 0.08;
+  controls.maxPolarAngle = Math.PI * 0.48;
+  controls.addEventListener('change', invalidate);
+  initialized = true;
+  applyResolution();
+  configureFlight(invalidate);
+  initStreetNavigator(camera, controls, canvas, updateNavigationModeUI, invalidate);
+  setLayer = setupLayerControls((mode) => {
+    const wasPrediction = layer === 'prediction';
+    layer = mode;
+    if (ready && wasPrediction !== (mode === 'prediction')) updatePredictionCamera();
+    updateGeometryControls();
+    element('tree-legend').hidden = mode !== 'canopy';
+    updateLayerInfo();
+    invalidate();
   });
-
-  // 6. Setup UI Events & Layers
-  setupLayerControls();
   setupUIEvents();
+  setupTerrainPicking(canvas, handleViewportClick);
+  resizeObserver = new ResizeObserver(applyResolution);
+  resizeObserver.observe(canvas.parentElement);
+  window.addEventListener('resize', applyResolution);
+  document.addEventListener('visibilitychange', onVisibilityChange);
 
-  // 7. Load Initial Scene (from backend API or default)
-  try {
-    const scenes = await fetchScenes();
-    if (scenes && scenes.length > 0) {
-      const latestScene = scenes[scenes.length - 1];
-      const sceneData = await fetchSceneDetails(latestScene.id);
-      sceneData.city_builder_mode = false;
-      await loadScene(sceneData);
-    } else {
-      await loadScene(DEFAULT_SCENE);
+  timestampSampler = new TimestampSampler(renderer, (sample) => {
+    if (sample.type !== 'render') return;
+    metrics.recordGpu(sample.frame, sample.durationMs, sample.at);
+    if (profileRun?.measuredGpuFrames.has(sample.frame)) {
+      profileRun.metrics.recordGpu(sample.frame, sample.durationMs, sample.at);
     }
-  } catch (err) {
-    console.warn('[Main] Loading fallback scene:', err);
-    await loadScene(DEFAULT_SCENE);
+  }, (error) => {
+    text('gpu-timing-note', 'GPU timing unavailable after query failure');
+    logError('timestamp-query', error);
+  });
+  text('gpu-timing-note', timestampSampler.supported ? 'GPU timestamps sampled every 350 ms' : 'GPU timestamps unavailable on this adapter');
+  telemetry.record('session', {
+    backend: backendInfo,
+    threeRevision: THREE.REVISION,
+    quality,
+    dpr: pixelRatio,
+    timestampQueries: timestampSampler.supported,
+    renderer: 'active-frontend',
+  });
+  diagnosticTimer = setInterval(() => {
+    void timestampSampler.drain();
+    updateDiagnostics();
+  }, 350);
+  await loadScene(requestedSceneId);
+}
+
+function applyResolution() {
+  if (!initialized || disposed) return;
+  const canvas = renderer.domElement;
+  const width = Math.max(1, Math.floor(canvas.clientWidth));
+  const height = Math.max(1, Math.floor(canvas.clientHeight));
+  if (profileRun && (Math.floor(width * pixelRatio) !== profileRun.configuration.canvasWidth ||
+      Math.floor(height * pixelRatio) !== profileRun.configuration.canvasHeight)) {
+    cancelProfile('Profile cancelled because the canvas dimensions changed.');
   }
-
-  // 8. Viewport Click Raycasting for Point Inspection
-  canvas.addEventListener('click', handleViewportClick);
-
-  // 9. Resize Listener
-  window.addEventListener('resize', onWindowResize);
-
-  // 10. Start Render Loop
-  lastFrameTime = performance.now();
-  requestAnimationFrame(renderLoop);
+  if (renderer.getPixelRatio() !== pixelRatio) renderer.setPixelRatio(pixelRatio);
+  renderer.getSize(drawingSize);
+  if (drawingSize.x !== width || drawingSize.y !== height) renderer.setSize(width, height, false);
+  camera.aspect = width / height;
+  camera.updateProjectionMatrix();
+  text('resolution-detail', `${canvas.width} × ${canvas.height} · DPR ${pixelRatio.toFixed(2)}${dprOverride !== null ? ' (query override)' : ''}`);
+  invalidate();
 }
 
-function updateNavigationModeUI(isStreet) {
-  const orbitBtn = document.getElementById('btn-mode-orbit');
-  const streetBtn = document.getElementById('btn-mode-street');
-  const streetHud = document.getElementById('street-hud');
-
-  if (orbitBtn) orbitBtn.classList.toggle('active', !isStreet);
-  if (streetBtn) streetBtn.classList.toggle('active', isStreet);
-  if (streetHud) streetHud.style.display = isStreet ? 'block' : 'none';
+function setQuality(value) {
+  if (!Object.hasOwn(qualityCaps, value)) throw new Error(`Unknown quality: ${value}`);
+  if (profileRun) throw new Error('Quality is frozen during the orbit profile.');
+  quality = value;
+  pixelRatio = dprOverride ?? Math.min(window.devicePixelRatio || 1, qualityCaps[quality]);
+  if (element('quality-select')) element('quality-select').value = quality;
+  setTerrainQuality(quality);
+  applyResolution();
+  telemetry?.record('event', { event: 'quality', quality, dpr: pixelRatio });
 }
-async function loadScene(sceneData) {
-  activeSceneData = sceneData;
 
-  const loader = document.getElementById('scene-loader');
-  if (loader) loader.classList.add('visible');
+function resetCamera() {
+  if (!controls || !getTerrainState().ready) return;
+  stopNavigation();
+  const bounds = getTerrainBounds();
+  const span = Math.max(bounds.width, bounds.depth);
+  const centerY = (bounds.minY + bounds.maxY) / 2;
+  const verticalHalfFov = THREE.MathUtils.degToRad(camera.fov / 2);
+  const horizontalHalfFov = Math.atan(Math.tan(verticalHalfFov) * camera.aspect);
+  const distance = Math.max(bounds.depth / Math.tan(verticalHalfFov), bounds.width / Math.tan(horizontalHalfFov)) * 0.62;
+  camera.near = Math.max(0.01, span / 4000);
+  camera.far = Math.max(span * 12, distance * 6, bounds.maxY + span * 8);
+  camera.updateProjectionMatrix();
+  controls.minDistance = span * 0.025;
+  controls.maxDistance = Math.max(span * 5, distance * 2);
+  controls.target.set(0, centerY, 0);
+  camera.position.set(0, bounds.maxY + distance * 0.7, distance * 0.8);
+  const damping = controls.enableDamping;
+  controls.enableDamping = false;
+  controls.update();
+  controls.enableDamping = damping;
+  if (layer === 'prediction') {
+    predictionCamera = null;
+    updatePredictionCamera();
+  }
+  invalidate();
+}
 
-  await updateTerrainScene(sceneData);
+function updatePredictionCamera() {
+  if (!controls || !getTerrainState().ready) return;
+  const active = layer === 'prediction';
+  stopNavigation();
+  if (active) {
+    if (!predictionCamera) predictionCamera = { position: camera.position.clone(), target: controls.target.clone() };
+    const bounds = getTerrainBounds();
+    const halfFov = THREE.MathUtils.degToRad(camera.fov / 2);
+    const distance = Math.max(bounds.depth / Math.tan(halfFov),
+      bounds.width / (Math.tan(halfFov) * camera.aspect)) * 0.55;
+    controls.target.set(0, 0, 0);
+    camera.position.set(0, distance, 0.001);
+  } else if (predictionCamera) {
+    camera.position.copy(predictionCamera.position);
+    controls.target.copy(predictionCamera.target);
+    predictionCamera = null;
+  }
+  controls.enableRotate = !active;
+  const damping = controls.enableDamping;
+  controls.enableDamping = false;
+  controls.update();
+  controls.enableDamping = damping;
+  invalidate();
+}
 
-  if (loader) loader.classList.remove('visible');
+function focusBuilding() {
+  if (!ready || profileRun || layer === 'prediction') return;
+  const bounds = getBuildingBounds().sort((a, b) =>
+    (a.minX + a.maxX) ** 2 + (a.minZ + a.maxZ) ** 2 -
+    (b.minX + b.maxX) ** 2 - (b.minZ + b.maxZ) ** 2)[0];
+  if (!bounds) return;
+  stopNavigation();
+  const x = (bounds.minX + bounds.maxX) / 2, z = (bounds.minZ + bounds.maxZ) / 2;
+  const span = Math.max(bounds.maxX - bounds.minX, bounds.maxZ - bounds.minZ, bounds.maxY - bounds.minY, 1);
+  controls.target.set(x, (bounds.minY + bounds.maxY) / 2, z);
+  camera.position.set(x + span, bounds.maxY + span * 0.7, z + span * 1.2);
+  const damping = controls.enableDamping;
+  controls.enableDamping = false;
+  controls.update();
+  controls.enableDamping = damping;
+  invalidate();
+}
 
-  // ── City-Builder 2D HUD + Camera positioning ──────────────────────────────
-  if (sceneData.city_builder_mode) {
-    const imgUrl = sceneData.assets?.optical_texture_url || sceneData.thumbnail_url;
-    showCityBuilderHUD(imgUrl);
-
-    // Isometric-ish angle: looking at the floating map card from a low drone POV
-    camera.position.set(0, 55, 75);
-    controls.target.set(0, 2, 0);
-    controls.update();
+function focusTree() {
+  if (!ready || profileRun || layer === 'prediction') return null;
+  const crown = getCrownCandidates().sort((a, b) =>
+    Number(a.evidence === 'raised-vegetation') - Number(b.evidence === 'raised-vegetation') ||
+    a.x ** 2 + a.z ** 2 - b.x ** 2 - b.z ** 2).find((candidate) =>
+      representation !== 'canopy' || candidate.bounds);
+  if (!crown) {
+    showError(new Error('No supported crown centre is available. A canopy region is not necessarily a single tree.'));
+    return null;
+  }
+  stopNavigation();
+  setLayer('canopy');
+  const spacing = source.reconstruction.trees.parameters.minimum_spacing_px;
+  let span = Math.max(6, Math.min(16, spacing * 600 / (source.width - 1)));
+  if (representation === 'canopy' && crown.bounds) {
+    const bounds = crown.bounds;
+    span = Math.max(bounds.maxX - bounds.minX, bounds.maxZ - bounds.minZ, bounds.maxY - bounds.minY,
+      4 * getTerrainBounds().width / (source.width - 1));
+    const x = (bounds.minX + bounds.maxX) / 2, y = (bounds.minY + bounds.maxY) / 2, z = (bounds.minZ + bounds.maxZ) / 2;
+    controls.minDistance = Math.max(0.02, span * 0.15);
+    controls.target.set(x, y, z);
+    camera.position.set(x + span * 0.85, y + span * 0.4, z + span * 1.1);
+  } else if (representation === 'canopy') {
+    const ground = getTerrainHeight(crown.x, crown.z);
+    if (!finite(ground)) {
+      showError(new Error('The selected canopy candidate has no loaded ground reference.'));
+      return null;
+    }
+    const rise = Math.max(0, crown.y - ground);
+    span = Math.max(span, rise * 0.9);
+    controls.target.set(crown.x, ground + rise * 0.55, crown.z);
+    camera.position.set(crown.x + span * 0.85, ground + rise * 0.55 + span * 0.35, crown.z + span * 1.1);
   } else {
-    hideCityBuilderHUD();
+    controls.target.set(crown.x, crown.y, crown.z);
+    camera.position.set(crown.x + span * 0.5,
+      Math.max(crown.y + span * 1.8, getTerrainBounds().maxY + span * 0.5), crown.z + span * 0.65);
   }
-
-  // ── HUD telemetry ──────────────────────────────────────────────────────────
-  const coordEl = document.getElementById('hud-coord');
-  const elevEl  = document.getElementById('hud-elev');
-  const aglEl   = document.getElementById('hud-agl');
-
-  if (coordEl && sceneData.bounds) {
-    const midLat = ((sceneData.bounds.min_lat + sceneData.bounds.max_lat) / 2).toFixed(4);
-    const midLon = ((sceneData.bounds.min_lon + sceneData.bounds.max_lon) / 2).toFixed(4);
-    coordEl.innerText = `${midLat}° N, ${midLon}° E`;
-    coordEl.className = 'telemetry-value val-cyan';
-  }
-  if (elevEl && sceneData.elevation_stats) {
-    elevEl.innerText = `${sceneData.elevation_stats.max_m} m`;
-  }
-  if (aglEl && sceneData.elevation_stats) {
-    aglEl.innerText = `${sceneData.elevation_stats.max_building_agl_m} m`;
-  }
-
-  // ── Active scene card ──────────────────────────────────────────────────────
-  const nameEl = document.getElementById('active-scene-name');
-  const subEl  = document.getElementById('active-scene-sub');
-  const iconEl = document.getElementById('active-scene-icon');
-  const icons  = { urban: '🏙️', mountain: '⛰️', sparse: '🌾', forest: '🌲', custom: '🛰️' };
-
-  if (nameEl) nameEl.innerText = sceneData.name;
-
-  const minElev = sceneData.elevation_stats?.min_m ?? sceneData.min_elevation_m ?? 0;
-  const maxElev = sceneData.elevation_stats?.max_m ?? sceneData.max_elevation_m ?? 100;
-  const aglVal = sceneData.elevation_stats?.max_building_agl_m ?? 35;
-  if (subEl) subEl.innerText = `${minElev}m – ${maxElev}m · AGL: ${aglVal}m`;
-
-  if (iconEl) {
-    const isMountain = sceneData.landscape_type === 'mountain' || sceneData.name.toLowerCase().includes('mount');
-    iconEl.innerText = isMountain ? '⛰️' : (icons[sceneData.landscape_type] || '🛰️');
-  }
-
-  // ── Scene telemetry stats panel ────────────────────────────────────────────
-  const statsPanel = document.getElementById('scene-stats-panel');
-  if (statsPanel && sceneData.elevation_stats) {
-    const e = sceneData.elevation_stats;
-    statsPanel.innerHTML = `
-      <div class="stat-row"><span class="stat-label">Ground Base</span><span class="stat-value">${e.ground_base_m} m</span></div>
-      <div class="stat-row"><span class="stat-label">Max AGL (GT)</span><span class="stat-value">${e.max_building_agl_m} m</span></div>
-      <div class="stat-row"><span class="stat-label">Max AGL (Pred)</span><span class="stat-value">${e.predicted_building_agl_m} m</span></div>
-      <div class="stat-row"><span class="stat-label">Accuracy</span><span class="stat-value val-emerald">${e.accuracy_percentage}%</span></div>
-      <div class="stat-row"><span class="stat-label">RMSE</span><span class="stat-value val-cyan">1.56 m</span></div>
-      <div class="stat-row"><span class="stat-label">CRS</span><span class="stat-value">${sceneData.crs || 'EPSG:32643'}</span></div>
-    `;
-  }
+  const damping = controls.enableDamping;
+  controls.enableDamping = false;
+  controls.update();
+  controls.enableDamping = damping;
+  invalidate();
+  return crown;
 }
 
-// ─── VIEWPORT CLICK → POINT INSPECTION & GCP CALIBRATION ─────────────────────
-async function handleViewportClick(e) {
-  // In street drive mode, drone flight, or 2D city-builder view — ignore
-  if (getIsFlying() || getIsStreetMode() || isCityBuilderActive()) return;
+function stopNavigation() {
+  if (getIsFlying()) toggleFlight(camera, controls, updateFlightUI);
+  if (getIsStreetMode()) disableStreetMode();
+}
 
-  const canvas = document.getElementById('three-canvas');
-  const hit = pickTerrainPixel(e, camera, getRaycastTargets(), canvas);
-  if (!hit) return;
-
-  // Handle GCP Mode
-  if (isGcpMode) {
-    const defaultH = activeSceneData.elevation_stats?.ground_base_m || 45.0;
-    const entered = prompt(
-      `🎯 Ground Control Point #${gcpPoints.length + 1}\nCoordinates: (${hit.pixel.x}, ${hit.pixel.y})\n\nEnter surveyed ground elevation in meters (ASL):`,
-      String(defaultH)
-    );
-    if (entered !== null && !isNaN(parseFloat(entered))) {
-      const height_m = parseFloat(entered);
-      gcpPoints.push({ x: hit.pixel.x, y: hit.pixel.y, height_m });
-      const bannerText = document.getElementById('gcp-status-text');
-      const applyBtn = document.getElementById('btn-apply-gcp');
-      if (bannerText) bannerText.innerText = `${gcpPoints.length} GCP point(s) recorded. Click more or apply fit.`;
-      if (applyBtn) applyBtn.style.display = 'inline-block';
+async function loadScene(sceneOrId, { preserveUpload = false } = {}) {
+  if (!initialized || fatalError) throw new Error('Renderer is not available. Reload the page to retry.');
+  const id = typeof sceneOrId === 'string' ? sceneOrId : sceneOrId?.id || sceneOrId?.scene_id;
+  if (!id) throw new Error('A scene ID is required.');
+  const generation = ++loadGeneration;
+  requestedSceneId = id;
+  if (!preserveUpload) uploadAbort?.abort();
+  sceneAbort?.abort();
+  inspectAbort?.abort();
+  transectAbort?.abort();
+  sceneAbort = new AbortController();
+  const abort = sceneAbort;
+  cancelProfile('Scene changed');
+  stopNavigation();
+  ready = false;
+  activeSceneData = null;
+  source = null;
+  predictionCamera = null;
+  if (controls) controls.enableRotate = layer !== 'prediction';
+  viewNotice = '';
+  sceneStatus = 'loading';
+  activity = 'loading';
+  metrics.resetWindow();
+  clearError();
+  hideInspectorBadge();
+  closeTransectDrawer();
+  resetSceneUI(`Loading ${id}…`);
+  setLoader(true, representation === 'canopy' ? 'Loading ground, building meshes and separate tree canopy...' :
+    representation === 'terrain' ? 'Loading ground reference and supported building meshes...' :
+    representation === 'structured' ? 'Determining objects and reconstructing roofs, roads and canopy...'
+      : 'Loading raw numeric height surface...');
+  if (!terrainInitialized) {
+    scene = new THREE.Scene();
+    initTerrain(scene, renderer, {
+      onInvalidate: invalidate,
+      onError: (error) => {
+        if (error?.name === 'AbortError') return;
+        showError(error, 'Terrain detail unavailable: ');
+        logError('terrain-stream', error);
+      },
+    });
+    terrainInitialized = true;
+  }
+  cancelTerrainLoad();
+  setTerrainQuality(quality);
+  setDisplacementMultiplier(relief);
+  setBuildingDisplay(buildingHeightFactor, crispBuildings);
+  setFootprintsVisible(footprints);
+  setTerrainShadows(shadows);
+  setLayer(layer);
+  invalidate();
+  try {
+    const data = typeof sceneOrId === 'string' ? await fetchSceneDetails(id, { signal: abort.signal }) : sceneOrId;
+    if (generation !== loadGeneration || abort.signal.aborted) return null;
+    if (representation === 'canopy' && data.source?.ground_reference?.available !== true) {
+      throw new Error('Separate tree canopy needs an aligned metric AGL ground reference. Use the original surface diagnostic for this source.');
     }
-    return;
+    if (representation === 'terrain' && data.source?.ground_reference?.available !== true) {
+      viewNotice = 'Ground reference unavailable for this source. Showing the heightfield diagnostic instead; no bare terrain was invented.';
+      representation = 'structured';
+      element('representation-select').value = representation;
+    }
+    const sceneData = { ...data, id, view: representation };
+    const manifest = await updateTerrainScene(sceneData);
+    if (generation !== loadGeneration || abort.signal.aborted) return null;
+    activeSceneData = sceneData;
+    source = manifest.source;
+    sceneStatus = 'ready';
+    updateSceneUI(manifest);
+    resetCamera();
+    telemetry?.record('event', {
+      event: 'scene-ready',
+      sceneId: id,
+      revision: manifest.revision,
+      source: { width: source.width, height: source.height, units: source.units, calibrated: source.calibrated, product: source.product },
+    });
+    invalidate();
+    return manifest;
+  } catch (error) {
+    if (generation !== loadGeneration || abort.signal.aborted || error?.name === 'AbortError') return null;
+    ready = false;
+    sceneStatus = 'error';
+    activity = 'error';
+    activeSceneData = null;
+    source = null;
+    abort.abort();
+    cancelTerrainLoad();
+    resetSceneUI(`Unable to load ${id}`);
+    setLoader(false);
+    showError(error, 'Scene load failed: ');
+    logError('scene-load', error);
+    invalidate();
+    throw error;
   }
-
-  const inspectResult = await inspectPoint(activeSceneData.id, hit.pixel.x, hit.pixel.y);
-  showInspectorBadge(inspectResult);
-
-  const coordEl = document.getElementById('hud-coord');
-  const elevEl  = document.getElementById('hud-elev');
-  const aglEl   = document.getElementById('hud-agl');
-  if (coordEl) coordEl.innerText = `${inspectResult.coordinates.latitude}° N, ${inspectResult.coordinates.longitude}° E`;
-  if (elevEl)  elevEl.innerText  = `${inspectResult.metrics.absolute_elevation_m} m`;
-  if (aglEl)   aglEl.innerText   = `${inspectResult.metrics.height_above_ground_m} m`;
 }
 
-// ─── UI EVENTS ────────────────────────────────────────────────────────────────
+function resetSceneUI(name) {
+  text('active-scene-name', name);
+  text('active-scene-sub', 'No active scene measurements');
+  text('hud-coord', 'Unavailable');
+  text('hud-elev', 'Unavailable');
+  text('hud-agl', 'Unavailable');
+  element('scene-stats-panel')?.replaceChildren();
+  text('scene-warnings', '');
+  text('reconstruction-summary', '');
+  text('segmentation-status', '');
+  text('tree-summary', 'Tree evidence is unavailable until the scene loads.');
+  text('tree-evidence', '');
+  text('height-scale-status', '');
+  text('surface-data-legend', '');
+  element('surface-data-legend').hidden = true;
+  element('layer-canopy').disabled = true;
+  element('layer-prediction').disabled = true;
+  element('btn-focus-tree').disabled = true;
+  element('tree-legend').hidden = true;
+  if (element('object-budget-notice')) element('object-budget-notice').hidden = true;
+}
+
+function addStat(panel, label, value) {
+  const row = document.createElement('div');
+  row.className = 'stat-row';
+  const name = document.createElement('span');
+  name.className = 'stat-label';
+  name.textContent = label;
+  const content = document.createElement('span');
+  content.className = 'stat-value';
+  content.textContent = value;
+  row.append(name, content);
+  panel.append(row);
+}
+
+function updateLayerInfo() {
+  const manifest = getTerrainState().manifest;
+  const legend = element('surface-data-legend');
+  legend.hidden = !manifest || !['heatmap', 'slope', 'prediction'].includes(layer);
+  element('layer-height').textContent = representation === 'surface' ? 'Source height' : 'Display height';
+  if (!manifest || legend.hidden) return;
+  if (layer === 'prediction') {
+    legend.textContent = `Original ${manifest.prediction.product} prediction: ${nativeValue(manifest.prediction.height_range[0])} to ` +
+      `${nativeValue(manifest.prediction.height_range[1])}. Flat 2D data map, not terrain geometry. ` +
+      'Ground filtering, object meshes, lighting and relief do not change these values. Inspect or export for original source samples.';
+  } else if (layer === 'heatmap') {
+    const basis = representation === 'canopy' ? 'ground, buildings and estimated canopy geometry' :
+      representation === 'terrain' ? 'ground reference and fitted building meshes' :
+      representation === 'structured' ? 'derived structures and canopy surface' : 'source-height surface at displayed LOD';
+    const range = manifest.display_height_range ?? manifest.height_range;
+    legend.textContent = `Color = ${basis}, ${nativeValue(range[0])} to ${nativeValue(range[1])}. ` +
+      `Buildings use ${buildingHeightFactor.toFixed(1)}x visual height above their foundations. ` +
+      'Colors follow rendered triangles; point inspection and the source map retain original values.';
+  } else {
+    legend.textContent = 'Color = rendered triangle slope, 0 to 90 degrees, including visual relief. ' +
+      (manifest.world.height_scale_mode === 'metric' ? 'Use source inspection for original slope measurements.' :
+        'Horizontal scale is unknown; this is a visual slope, not a measured terrain gradient.');
+  }
+}
+
+function updateGeometryControls(stats = getTerrainStats()) {
+  const blocked = layer === 'prediction' || Boolean(profileRun);
+  for (const id of ['btn-mode-street', 'btn-drone-flight', 'relief-slider', 'building-height-slider',
+    'building-crisp-toggle', 'shadows-toggle', 'footprints-toggle']) {
+    element(id).disabled = blocked;
+  }
+  element('btn-focus-building').disabled = blocked || !stats.meshedBuildings;
+  element('btn-focus-tree').disabled = blocked || !(representation === 'canopy' ? stats.crownMeshes : stats.crownCandidates);
+  element('building-height-slider').disabled = blocked || !stats.meshedBuildings;
+  element('building-crisp-toggle').disabled = blocked || !stats.meshedBuildings;
+}
+
+function updateSceneUI(manifest) {
+  text('active-scene-name', activeSceneData.name || activeSceneData.id);
+  text('active-scene-sub', `${nativeValue(manifest.height_range?.[0])} – ${nativeValue(manifest.height_range?.[1])}`);
+  text('active-scene-icon', '🛰️');
+  text('hud-elev-label', source.units === 'm' ? 'HEIGHT:' : 'RELATIVE:');
+  const reconstruction = source.reconstruction;
+  element('layer-prediction').disabled = !manifest.prediction;
+  text('height-scale-status', manifest.world.height_scale_label || 'Source-defined display scale.');
+  const groundView = representation === 'terrain';
+  const canopyView = representation === 'canopy';
+  const groundOption = element('representation-select').querySelector('[value="terrain"]');
+  groundOption.disabled = source.ground_reference?.available !== true;
+  element('representation-select').querySelector('[value="canopy"]').disabled = source.ground_reference?.available !== true;
+  text('representation-status', viewNotice || (canopyView
+    ? 'Supported crowns, trunks and branches sit above ground. Unresolved canopy is kept in the source map and diagnostics, not drawn as solid or translucent sheets.'
+    : groundView
+    ? `${source.ground_reference.label} Original height samples remain unchanged for measurement.`
+    : representation === 'structured'
+      ? 'Fitted roof/wall meshes with canopy and unsupported object relief. This is not bare-ground terrain.'
+      : 'Raw model surface for diagnosis. This is not an object-reconstructed scene.'));
+  const counts = reconstruction?.counts;
+  const semanticInference = reconstruction?.semantic_provenance?.inference;
+  text('segmentation-status', reconstruction
+    ? semanticInference?.provider === 'joint'
+      ? `Road/building/tree masks: ${reconstruction.model.id}. ` +
+        (semanticInference.shared_forward ? 'Height and labels came from one shared inference pass. ' :
+          'The selected trained head labels this existing scene. ') +
+        'Class probabilities are estimates, not accuracy scores.'
+      : `Road/building/tree masks: separate semantic model ${reconstruction.model.id}.`
+    : 'Original height surface; no semantic geometry is applied.');
+  text('reconstruction-summary', groundView || canopyView
+    ? `${counts.meshed_buildings ?? 0} supported building meshes on the ground reference. ` +
+      `${counts.hidden_unsupported_buildings ?? 0} unresolved candidates remain in the independent source prediction map. ` +
+      (canopyView ? 'Tree foliage is separate; roads remain on the ground surface.' : 'Canopy is off; roads follow the ground surface.')
+    : counts
+    ? `${counts.meshed_buildings ?? 0} building meshes replace their terrain relief. ` +
+      `${counts.unmeshed_buildings ?? counts.skipped_roofs ?? 0} unsupported regions remain in the source surface. ` +
+      `${(100 * (counts.class_pixels?.road ?? 0) / (source.width * source.height)).toFixed(1)}% road coverage. ` +
+      `${(100 * counts.unknown_or_low_confidence_pixels / (source.width * source.height)).toFixed(1)}% uncertain pixels left unchanged.`
+    : 'Original numeric height data. No semantic shaping is applied.');
+  const trees = reconstruction?.trees;
+  const treesAvailable = trees?.status === 'available';
+  element('layer-canopy').disabled = !treesAvailable;
+  if (!treesAvailable && layer === 'canopy') setLayer('optical');
+  element('tree-legend').hidden = layer !== 'canopy' || !treesAvailable;
+  element('tree-legend').querySelector('.tree-possible').textContent = canopyView
+    ? 'Amber: uncertain vegetation evidence only, without tree geometry.'
+    : 'Amber: possible raised-vegetation canopy.';
+  text('tree-summary', treesAvailable
+    ? `${(100 * trees.counts.tree_pixels / (source.width * source.height)).toFixed(1)}% explicit tree-class canopy. ` +
+      (semanticInference?.vegetation_semantics === 'low-vegetation'
+        ? `${trees.counts.height_semantic_disagreements ?? 0} low-vegetation/height disagreements excluded. `
+        : `${(100 * trees.counts.height_supported_pixels / (source.width * source.height)).toFixed(1)}% possible raised vegetation. `) +
+      `${trees.counts.crown_candidates} estimated crown centres, not a tree count.`
+    : trees?.reason || 'Separate tree labels are unavailable in the original surface view. Generic vegetation is not a tree mask.');
+  text('tree-evidence', treesAvailable
+    ? canopyView
+      ? 'Connected crowns follow confident tree pixels and source top heights. Trunks and branches use supported crown candidates only; unresolved patches are not a verified tree inventory.'
+      : `${trees.height_evidence} Leaf-off canopy and shadows remain difficult; these are estimates, not verified tree instances.`
+    : groundView ? 'Tree relief, canopy overlays and crown markers are disabled in this view. Optical imagery may still contain photographed trees and shadows.'
+    : 'The optical view remains available; trees are not guessed from image brightness or generic vegetation.');
+  const panel = element('scene-stats-panel');
+  panel.replaceChildren();
+  for (const [label, value] of [
+    ['View', canopyView ? 'Ground + buildings + separate canopy' : groundView ? 'Ground + supported building meshes' :
+      representation === 'structured' ? 'Heightfield reconstruction (diagnostic)' : 'Raw diagnostic surface'],
+    ['Source', source.label || 'Unavailable'],
+    ['Pixels', `${source.width} × ${source.height}`],
+    ['Native units', source.units === 'm' ? 'metres' : 'relative (unitless)'],
+    ['Product', source.product || 'Unavailable'],
+    ['Calibration', source.calibrated === true ? 'Declared by source; not an accuracy score' : 'Uncalibrated / estimate'],
+    ['GSD', finite(source.gsd_m) && source.gsd_m > 0 ? `${source.gsd_m} m / pixel` : 'Unavailable'],
+    ['Terrain reference', source.ground_reference?.kind === 'source-minus-agl' ? 'Aligned surface minus AGL; broad relief retained' :
+      source.ground_reference?.kind === 'local-plane' ? 'Local plane only; no absolute terrain elevation' : 'Unavailable'],
+    ['Model / engine', activeSceneData.engine_used || activeSceneData.elevation_stats?.height_model?.name || 'Not supplied'],
+    ...(reconstruction ? [['Object segmentation', reconstruction.model.id],
+      ['Surface reconstruction', reconstruction.algorithm]] : []),
+    ...(treesAvailable ? [['Tree identification', trees.algorithm],
+      ['Crown spacing', `${trees.parameters.minimum_spacing_px} source pixels`],
+      ['Unresolved canopy regions', String(trees.counts.unresolved_components)]] : []),
+    ['Georeference', activeSceneData.is_georeferenced === true ? activeSceneData.crs || 'Present; CRS unavailable' : 'Unavailable'],
+  ]) addStat(panel, label, value);
+  const warnings = [
+    ...(viewNotice ? [viewNotice] : []),
+    ...(Array.isArray(source.warnings) ? source.warnings : []),
+    ...(Array.isArray(activeSceneData.warnings) ? activeSceneData.warnings : []),
+    ...(Array.isArray(activeSceneData.elevation_stats?.warnings) ? activeSceneData.elevation_stats.warnings : []),
+    ...(Array.isArray(trees?.warnings) ? trees.warnings : []),
+  ];
+  if (!source.calibrated) warnings.unshift('Heights are not surveyed truth. Model and legacy-source estimates remain estimates.');
+  text('scene-warnings', [...new Set(warnings)].join(' '));
+  updateLayerInfo();
+}
+
+async function handleViewportClick(event) {
+  if (!ready || getIsFlying() || getIsStreetMode() || profileRun) return;
+  const hit = pickTerrainPixel(event, camera, renderer.domElement);
+  if (!hit) return;
+  const generation = loadGeneration;
+  inspectAbort?.abort();
+  inspectAbort = new AbortController();
+  const abort = inspectAbort;
+  hideInspectorBadge();
+  for (const id of ['hud-coord', 'hud-elev', 'hud-agl']) text(id, 'Loading…');
+  try {
+    const result = await inspectPoint(activeSceneData.id, hit.pixel.x, hit.pixel.y, { signal: abort.signal });
+    if (generation !== loadGeneration || abort.signal.aborted) return;
+    showInspectorBadge(result, { source: { ...source, ...result.source }, hit });
+    const values = describeInspection(result, source);
+    text('hud-coord', values.coordinates);
+    text('hud-elev', values.height);
+    text('hud-agl', values.agl);
+  } catch (error) {
+    if (generation !== loadGeneration || abort.signal.aborted) return;
+    showInspectorError(error);
+    for (const id of ['hud-coord', 'hud-elev', 'hud-agl']) text(id, 'Unavailable');
+    logError('inspect', error);
+  }
+}
+
+function updateNavigationModeUI(street) {
+  element('btn-mode-orbit')?.classList.toggle('active', !street);
+  element('btn-mode-street')?.classList.toggle('active', street);
+  if (element('street-hud')) element('street-hud').style.display = street ? 'block' : 'none';
+  invalidate();
+}
+
+function updateFlightUI(flying) {
+  text('btn-drone-flight', flying ? 'Stop keyboard flight' : 'Keyboard flight');
+  element('btn-drone-flight')?.classList.toggle('flight-active', flying);
+}
+
 function setupUIEvents() {
-  // Navigation Mode: Orbit (Satellite)
-  const modeOrbitBtn = document.getElementById('btn-mode-orbit');
-  if (modeOrbitBtn) {
-    modeOrbitBtn.addEventListener('click', () => {
-      disableStreetMode();
-      updateNavigationModeUI(false);
-    });
-  }
-
-  // Navigation Mode: Street (WASD)
-  const modeStreetBtn = document.getElementById('btn-mode-street');
-  if (modeStreetBtn) {
-    modeStreetBtn.addEventListener('click', () => {
-      enableStreetMode();
-      updateNavigationModeUI(true);
-    });
-  }
-
-  // Autonomous Drone Flight button
-  const flightBtn = document.getElementById('btn-drone-flight');
-  if (flightBtn) {
-    flightBtn.addEventListener('click', () => {
-      if (getIsStreetMode()) {
-        disableStreetMode();
-        updateNavigationModeUI(false);
-      }
-      toggleFlight(camera, controls, (isFlying) => {
-        flightBtn.innerHTML   = isFlying ? '<span>⏸</span> STOP FLIGHT' : '<span>▶</span> CINEMATIC FLIGHT';
-        flightBtn.style.background = isFlying
-          ? 'linear-gradient(135deg, #F43F5E, #E11D48)'
-          : 'linear-gradient(135deg, #00F2FE, #00A3FE)';
-      });
-    });
-  }
-
-  // Camera Reset
-  const resetBtn = document.getElementById('btn-reset-cam');
-  if (resetBtn) {
-    resetBtn.addEventListener('click', () => {
-      if (getIsStreetMode()) {
-        disableStreetMode();
-        updateNavigationModeUI(false);
-      }
-      camera.position.set(0, 58, 62);
-      controls.target.set(0, 0, 0);
-      controls.update();
-    });
-  }
-
-  // 2D cross-section transect
-  // 3D Height Relief Slider
-  const reliefSlider = document.getElementById('relief-slider');
-  const reliefVal = document.getElementById('relief-val');
-  if (reliefSlider) {
-    reliefSlider.addEventListener('input', (e) => {
-      const val = parseFloat(e.target.value);
-      if (reliefVal) reliefVal.innerText = `${val.toFixed(1)}x`;
-      setDisplacementMultiplier(val);
-    });
-  }
-
-  // Sample 2D Cross-Section Transect Button
-  const transectBtn = document.getElementById('btn-sample-transect');
-  if (transectBtn) {
-    transectBtn.addEventListener('click', async () => {
-      const transectData = await fetchTransect(
-        activeSceneData.id,
-        { x: 120, y: 200 },
-        { x: 900, y: 820 },
-        120
-      );
-      transectData.scene_name   = activeSceneData.name;
-      transectData.ground_base_m = activeSceneData.elevation_stats?.ground_base_m ?? 0;
-      renderElevationProfile(transectData);
-    });
-  }
-
-  // Transect drawer close
-  const closeDrawerBtn = document.getElementById('btn-close-drawer');
-  if (closeDrawerBtn) closeDrawerBtn.addEventListener('click', closeTransectDrawer);
-
-  // Reset to Default Scene
-  const resetDefaultBtn = document.getElementById('btn-reset-default-scene');
-  if (resetDefaultBtn) {
-    resetDefaultBtn.addEventListener('click', () => {
-      if (getIsStreetMode()) {
-        disableStreetMode();
-        updateNavigationModeUI(false);
-      }
-      resetDropzoneUI();
-      loadScene(DEFAULT_SCENE);
-    });
-  }
-
-  // Benchmarks Modal
-  const openModalBtn = document.getElementById('btn-open-benchmarks');
-  const closeModalBtn = document.getElementById('btn-close-modal');
-  const modal         = document.getElementById('benchmarkModal');
-
-  if (openModalBtn && modal) {
-    openModalBtn.addEventListener('click', async () => {
-      const data  = await fetchBenchmarks();
-      const tbody = document.getElementById('benchmark-tbody');
-      if (tbody && data.stratified_results) {
-        tbody.innerHTML = data.stratified_results.map(row => `
-          <tr>
-            <td style="color:#FFFFFF;font-weight:600;">${row.landscape_type}</td>
-            <td>${row.dynamic_range}</td>
-            <td class="metric-pill">${row.rmse_m} m</td>
-            <td>${row.mae_m} m</td>
-            <td>${row.pearson_r}</td>
-          </tr>
-        `).join('');
-      }
-      modal.classList.add('open');
-    });
-  }
-  if (closeModalBtn && modal) {
-    closeModalBtn.addEventListener('click', () => modal.classList.remove('open'));
-    modal.addEventListener('click', (e) => { if (e.target === modal) modal.classList.remove('open'); });
-  }
-
-  // Live GCP Calibration Toggle
-  const toggleGcpBtn = document.getElementById('btn-toggle-gcp');
-  const gcpBanner = document.getElementById('gcp-hud-banner');
-  const applyGcpBtn = document.getElementById('btn-apply-gcp');
-  const cancelGcpBtn = document.getElementById('btn-cancel-gcp');
-
-  if (toggleGcpBtn) {
-    toggleGcpBtn.addEventListener('click', () => {
-      isGcpMode = !isGcpMode;
-      toggleGcpBtn.classList.toggle('active', isGcpMode);
-      if (gcpBanner) gcpBanner.style.display = isGcpMode ? 'block' : 'none';
-      if (isGcpMode) {
-        if (getIsStreetMode()) {
-          disableStreetMode();
-          updateNavigationModeUI(false);
-        }
-        gcpPoints = [];
-        const bannerText = document.getElementById('gcp-status-text');
-        if (bannerText) bannerText.innerText = 'Click terrain point to drop GCP reference (0 points set)';
-        if (applyGcpBtn) applyGcpBtn.style.display = 'none';
-      }
-    });
-  }
-
-  if (cancelGcpBtn) {
-    cancelGcpBtn.addEventListener('click', () => {
-      isGcpMode = false;
-      if (toggleGcpBtn) toggleGcpBtn.classList.remove('active');
-      if (gcpBanner) gcpBanner.style.display = 'none';
-    });
-  }
-
-  if (applyGcpBtn) {
-    applyGcpBtn.addEventListener('click', async () => {
-      if (gcpPoints.length === 0) return;
-      applyGcpBtn.innerText = 'Fitting...';
-      try {
-        const res = await calibrateGCP(gcpPoints, activeSceneData.id);
-        if (res.elevation_stats) {
-          activeSceneData.elevation_stats = res.elevation_stats;
-          const elevEl = document.getElementById('hud-elev');
-          if (elevEl) elevEl.innerText = `${res.elevation_stats.max_m} m`;
-          alert(`✓ Live RANSAC Re-calibration Successful!\n• GCP Points: ${res.num_gcps}\n• Fitted Slope: ${res.slope}\n• Vertical Intercept: ${res.intercept}m\n• Validated RMSE: ${res.elevation_stats.rmse_m}m`);
-        }
-        isGcpMode = false;
-        if (toggleGcpBtn) toggleGcpBtn.classList.remove('active');
-        if (gcpBanner) gcpBanner.style.display = 'none';
-      } catch (err) {
-        alert('GCP Calibration error: ' + err.message);
-      } finally {
-        applyGcpBtn.innerText = 'Apply Fit';
-      }
-    });
-  }
-
-  // GIS GeoTIFF Download
-  const downloadGeotiffBtn = document.getElementById('btn-download-geotiff');
-  if (downloadGeotiffBtn) {
-    downloadGeotiffBtn.addEventListener('click', () => {
-      const url = activeSceneData.assets?.geotiff_download_url || `/api/export/${activeSceneData.id}`;
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${activeSceneData.id || 'dsm'}_metric.tif`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-    });
-  }
-
-  // ── Upload / Drag & Drop ───────────────────────────────────────────────────
+  element('representation-select').value = representation;
+  element('representation-select').addEventListener('change', (event) => {
+    representation = event.target.value;
+    void loadScene(requestedSceneId).catch(() => {});
+  });
+  element('quality-select').value = quality;
+  element('footprints-toggle').checked = footprints;
+  element('quality-select').addEventListener('change', (event) => setQuality(event.target.value));
+  element('continuous-render').checked = continuous;
+  element('continuous-render').addEventListener('change', (event) => {
+    continuous = event.target.checked;
+    invalidate();
+  });
+  element('footprints-toggle').addEventListener('change', (event) => {
+    footprints = event.target.checked;
+    setFootprintsVisible(footprints);
+    invalidate();
+  });
+  element('shadows-toggle').addEventListener('change', (event) => {
+    shadows = event.target.checked;
+    setTerrainShadows(shadows);
+    invalidate();
+  });
+  element('relief-slider').addEventListener('input', (event) => {
+    relief = Number(event.target.value);
+    text('relief-val', `${relief.toFixed(1)}× (visual only)`);
+    setDisplacementMultiplier(relief);
+    invalidate();
+  });
+  element('building-height-slider').addEventListener('input', (event) => {
+    buildingHeightFactor = Number(event.target.value);
+    text('building-height-val', `${buildingHeightFactor.toFixed(1)}x (buildings only; predicted metres unchanged)`);
+    setBuildingDisplay(buildingHeightFactor, crispBuildings);
+    updateLayerInfo();
+    invalidate();
+  });
+  element('building-crisp-toggle').addEventListener('change', (event) => {
+    crispBuildings = event.target.checked;
+    setBuildingDisplay(buildingHeightFactor, crispBuildings);
+    invalidate();
+  });
+  element('btn-mode-orbit').addEventListener('click', () => { stopNavigation(); invalidate(); });
+  element('btn-mode-street').addEventListener('click', () => {
+    if (!ready || profileRun || layer === 'prediction') return;
+    if (getIsFlying()) toggleFlight(camera, controls, updateFlightUI);
+    enableStreetMode();
+    invalidate();
+  });
+  element('btn-drone-flight').addEventListener('click', () => {
+    if (!ready || profileRun || layer === 'prediction') return;
+    if (getIsStreetMode()) disableStreetMode();
+    toggleFlight(camera, controls, updateFlightUI);
+  });
+  element('btn-reset-cam').addEventListener('click', () => { cancelProfile('View reset'); resetCamera(); });
+  element('btn-focus-building').addEventListener('click', focusBuilding);
+  element('btn-focus-tree').addEventListener('click', focusTree);
+  element('btn-close-drawer').addEventListener('click', closeTransectDrawer);
+  element('btn-sample-transect').addEventListener('click', sampleTransect);
+  element('btn-reset-default-scene').addEventListener('click', () => void loadScene('dc-03-26').catch(() => {}));
+  element('btn-retry-scene').addEventListener('click', () => void loadScene(requestedSceneId).catch(() => {}));
+  element('btn-view-source').addEventListener('click', () => {
+    representation = 'surface';
+    element('representation-select').value = representation;
+    setLayer('prediction');
+    void loadScene(requestedSceneId).catch(() => {});
+  });
+  element('btn-profile').addEventListener('click', () => {
+    void profile().catch((error) => text('profile-result', error.message));
+  });
+  element('btn-export-telemetry').addEventListener('click', exportTelemetry);
+  setupBenchmarkModal();
   setupUploadZone();
 }
 
-// ─── UPLOAD DROPZONE ─────────────────────────────────────────────────────────
-function setupUploadZone() {
-  const dropzone  = document.getElementById('upload-dropzone');
-  const fileInput = document.getElementById('file-input');
-  if (!dropzone || !fileInput) return;
-
-  dropzone.addEventListener('click', (e) => {
-    if (e.target !== fileInput) fileInput.click();
-  });
-
-  dropzone.addEventListener('dragover', (e) => {
-    e.preventDefault();
-    dropzone.classList.add('drag-over');
-  });
-
-  dropzone.addEventListener('dragleave', (e) => {
-    if (!dropzone.contains(e.relatedTarget)) dropzone.classList.remove('drag-over');
-  });
-
-  dropzone.addEventListener('drop', async (e) => {
-    e.preventDefault();
-    dropzone.classList.remove('drag-over');
-    if (e.dataTransfer.files.length > 0) {
-      await handleUploadedFiles(Array.from(e.dataTransfer.files));
-    }
-  });
-
-  fileInput.addEventListener('change', async (e) => {
-    if (e.target.files.length > 0) {
-      await handleUploadedFiles(Array.from(e.target.files));
-    }
-  });
-}
-
-async function handleUploadedFiles(files) {
-  // Filter for images
-  const validFiles = files.filter(f => f.type.startsWith('image/') || /\.(png|jpe?g|tiff?)$/i.test(f.name));
-  
-  if (validFiles.length === 0) {
-    setDropzoneStatus('error', '❌ Unsupported format — use PNG, JPG, or TIF', files[0]?.name || '');
-    return;
-  }
-  if (validFiles.length > 2) {
-    setDropzoneStatus('error', '❌ Please drop only 1 or 2 images (Optical + Depth)', '');
-    return;
-  }
-
-  const name = validFiles.map(f => f.name).join(' + ');
-  setDropzoneStatus('loading', `⚙️  Processing ${validFiles.length > 1 ? 'files' : 'file'}…`, name);
-
+async function sampleTransect() {
+  if (!ready) return;
+  const generation = loadGeneration;
+  transectAbort?.abort();
+  transectAbort = new AbortController();
+  const abort = transectAbort;
+  const button = element('btn-sample-transect');
+  button.disabled = true;
+  const width = source.width - 1, height = source.height - 1;
   try {
-    let uploadedSceneData;
-    const file = validFiles[0];
+    const result = await fetchTransect(activeSceneData.id,
+      { x: Math.round(width * 0.1), y: Math.round(height * 0.2) },
+      { x: Math.round(width * 0.9), y: Math.round(height * 0.8) },
+      120, { signal: abort.signal });
+    if (generation !== loadGeneration || abort.signal.aborted) return;
+    renderElevationProfile({ ...result, source: { ...source, ...result.source }, scene_name: activeSceneData.name || activeSceneData.id });
+  } catch (error) {
+    if (generation !== loadGeneration || abort.signal.aborted) return;
+    showError(error, 'Cross-section unavailable: ');
+    logError('transect', error);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function setupBenchmarkModal() {
+  const modal = element('benchmarkModal');
+  element('btn-open-benchmarks').addEventListener('click', async () => {
+    modal.classList.add('open');
+    const body = element('benchmark-tbody');
+    body.replaceChildren();
+    text('benchmark-note', 'Loading recorded validation results…');
     try {
-      uploadedSceneData = await uploadTile(file);
-      uploadedSceneData.city_builder_mode = false; // Real 3D continuous elevation terrain mesh
-    } catch (apiErr) {
-      console.warn("[DepthWizard] Backend upload error, using local canvas fallback:", apiErr.message);
-      uploadedSceneData = await createDynamicSceneFromImage(validFiles);
-      uploadedSceneData.city_builder_mode = false; // Real 3D continuous elevation terrain mesh
+      const data = await fetchBenchmarks();
+      const rows = data.stratified_results || [];
+      for (const entry of rows) {
+        const row = document.createElement('tr');
+        for (const value of [
+          entry.landscape_type || 'Unnamed dataset',
+          finite(entry.within_3m) ? `${(entry.within_3m * 100).toFixed(1)}%` : 'Unavailable',
+          finite(entry.rmse_m) ? `${entry.rmse_m} m` : 'Unavailable',
+          finite(entry.mae_m) ? `${entry.mae_m} m` : 'Unavailable',
+          finite(entry.pearson_r) ? entry.pearson_r : 'Unavailable',
+        ]) {
+          const cell = document.createElement('td');
+          cell.textContent = value;
+          row.append(cell);
+        }
+        body.append(row);
+      }
+      text('benchmark-note', [data.validation_dataset, data.note, !rows.length ? 'No validation results available.' : '',
+        'These dataset metrics are not a measured accuracy claim for the current scene.'].filter(Boolean).join(' '));
+    } catch (error) {
+      text('benchmark-note', `Validation results unavailable: ${error.message}`);
+      logError('benchmarks', error);
     }
+  });
+  element('btn-close-modal').addEventListener('click', () => modal.classList.remove('open'));
+  modal.addEventListener('click', (event) => { if (event.target === modal) modal.classList.remove('open'); });
+}
 
-    if (getIsStreetMode()) {
-      disableStreetMode();
-      updateNavigationModeUI(false);
+function setupUploadZone() {
+  const dropzone = element('upload-dropzone');
+  const opticalInput = element('file-input');
+  const heightInput = element('height-file-input');
+  let opticalFile = null;
+  let heightFile = null;
+  const selectOptical = (file) => {
+    opticalFile = file || null;
+    text('upload-filename', opticalFile?.name || 'No optical file selected');
+    setUploadStatus('Select an optional height raster, or upload optical only for model inference.');
+  };
+  dropzone.addEventListener('click', () => opticalInput.click());
+  dropzone.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      opticalInput.click();
     }
-
-    await loadScene(uploadedSceneData);
-
-    camera.position.set(0, 58, 62);
-    controls.target.set(0, 0, 0);
-    controls.update();
-
-    setDropzoneStatus('success', `✓ Loaded`, name);
-  } catch (err) {
-    console.error('[Upload] Error:', err);
-    setDropzoneStatus('error', `❌ Failed: ${err.message}`, name);
-  }
+  });
+  opticalInput.addEventListener('change', () => selectOptical(opticalInput.files[0]));
+  heightInput.addEventListener('change', () => {
+    heightFile = heightInput.files[0] || null;
+    element('height-options').hidden = !heightFile;
+  });
+  dropzone.addEventListener('dragover', (event) => { event.preventDefault(); dropzone.classList.add('drag-over'); });
+  dropzone.addEventListener('dragleave', () => dropzone.classList.remove('drag-over'));
+  dropzone.addEventListener('drop', (event) => {
+    event.preventDefault();
+    dropzone.classList.remove('drag-over');
+    if (event.dataTransfer.files.length !== 1) {
+      setUploadStatus('Choose optical and height rasters in their separate labelled fields; file roles are never guessed.', true);
+      return;
+    }
+    selectOptical(event.dataTransfer.files[0]);
+  });
+  element('height-encoding').addEventListener('change', () => {
+    const encoding = element('height-encoding').value;
+    element('height-range-options').hidden = encoding !== 'png16-normalized';
+    element('height-units-field').hidden = !['png16-normalized', 'float32'].includes(encoding);
+  });
+  element('btn-clear-height').addEventListener('click', () => {
+    heightInput.value = '';
+    heightFile = null;
+    element('height-options').hidden = true;
+  });
+  element('upload-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (!opticalFile) { setUploadStatus('Choose the optical image first.', true); return; }
+    const encoding = element('height-encoding').value;
+    if (heightFile && !encoding) { setUploadStatus('Choose the exact height encoding; it is not inferred from the file.', true); return; }
+    const options = { heightFile };
+    const gsd = element('height-gsd').value.trim();
+    if (gsd) {
+      options.gsdM = Number(gsd);
+      if (!finite(options.gsdM) || options.gsdM <= 0 || options.gsdM > 100000) {
+        setUploadStatus('Known GSD must be positive and at most 100000 m/pixel. Leave it blank if unknown.', true);
+        return;
+      }
+    }
+    if (heightFile) {
+      const transforms = {
+        'png16-metres': { heightUnits: 'm', heightScale: 65535, heightOffset: 0 },
+        'png16-centimetres': { heightUnits: 'm', heightScale: 655.35, heightOffset: 0 },
+        'png16-relative': { heightUnits: 'relative', heightScale: 65535, heightOffset: 0 },
+      };
+      options.heightEncoding = encoding === 'float32' ? 'float32' : 'png16-normalized';
+      if (transforms[encoding]) Object.assign(options, transforms[encoding]);
+      else {
+        options.heightUnits = element('height-units').value;
+        if (!['m', 'relative'].includes(options.heightUnits)) {
+          setUploadStatus('Declare the native output units explicitly: metres or relative.', true);
+          return;
+        }
+      }
+      options.heightProduct = element('height-product').value;
+      if (options.heightUnits === 'relative' && options.heightProduct === 'DSM') {
+        setUploadStatus('Absolute DSM requires declared metre units; use rDSM for relative heights.', true);
+        return;
+      }
+    }
+    if (heightFile && encoding === 'png16-normalized') {
+      const minimum = element('height-min').value;
+      const maximum = element('height-max').value;
+      if (!minimum.trim() || !maximum.trim() || !finite(Number(minimum)) || !finite(Number(maximum)) ||
+          !finite(Number(maximum) - Number(minimum)) || Number(maximum) < Number(minimum)) {
+        setUploadStatus('Provide a finite native range for normalized uint16 (maximum must be at least minimum; equal values declare a flat raster).', true);
+        return;
+      }
+      options.heightScale = Number(maximum) - Number(minimum);
+      options.heightOffset = Number(minimum);
+    }
+    uploadAbort?.abort();
+    uploadAbort = new AbortController();
+    const abort = uploadAbort;
+    const button = element('btn-upload');
+    button.disabled = true;
+    setUploadStatus(heightFile ? 'Uploading aligned rasters and preparing streamed terrain…' : 'Uploading optical image and running the configured height model…');
+    try {
+      const result = await uploadTile(opticalFile, { ...options, signal: abort.signal });
+      if (abort.signal.aborted) return;
+      const id = result.id || result.scene_id;
+      if (!id) throw new Error('Upload response did not include a scene ID.');
+      await loadScene(id, { preserveUpload: true });
+      if (!abort.signal.aborted) setUploadStatus('Source terrain loaded. Refinement continues on demand.');
+    } catch (error) {
+      if (abort.signal.aborted) return;
+      setUploadStatus(`Upload failed: ${error.message}`, true);
+      logError('upload', error);
+    } finally {
+      if (uploadAbort === abort) button.disabled = false;
+    }
+  });
 }
 
-function setDropzoneStatus(type, msg, filename) {
-  const statusEl = document.getElementById('upload-status-msg');
-  const filenameEl = document.getElementById('upload-filename');
-  const dotEl = document.getElementById('upload-status-dot');
-  if (!statusEl) return;
-
-  const colorMap = { loading: '#F59E0B', success: '#00FFA3', error: '#F43F5E' };
-  statusEl.innerText = msg;
-  statusEl.style.color = colorMap[type] || '#94A3B8';
-  if (dotEl) { dotEl.style.background = colorMap[type]; dotEl.style.display = 'inline-block'; }
-  if (filenameEl) filenameEl.innerText = filename;
+function setUploadStatus(message, failed = false) {
+  text('upload-status-msg', message);
+  element('upload-status-msg')?.classList.toggle('error-text', failed);
 }
 
-function resetDropzoneUI() {
-  setDropzoneStatus('idle', 'Ready for upload', '');
-  const dotEl = document.getElementById('upload-status-dot');
-  if (dotEl) dotEl.style.display = 'none';
+function invalidate() {
+  dirty = true;
+  if (!initialized || disposed || fatalError || document.hidden || rendering || raf) return;
+  raf = requestAnimationFrame(renderLoop);
 }
 
-// ─── RESIZE ──────────────────────────────────────────────────────────────────
-function onWindowResize() {
-  const canvas = document.getElementById('three-canvas');
-  if (!canvas || !renderer || !camera) return;
-  camera.aspect = canvas.clientWidth / canvas.clientHeight;
-  camera.updateProjectionMatrix();
-  renderer.setSize(canvas.clientWidth, canvas.clientHeight);
-}
-
-// ─── RENDER LOOP ─────────────────────────────────────────────────────────────
 function renderLoop(time) {
-  requestAnimationFrame(renderLoop);
-
-  const delta = Math.min((time - lastFrameTime) / 1000, 0.1);
-  lastFrameTime = time;
-
-  // FPS calculation
-  frames++;
-  if (time > lastTime + 1000) {
-    if (fpsEl) fpsEl.innerText = Math.round((frames * 1000) / (time - lastTime));
-    lastTime = time;
-    frames = 0;
-  }
-
-  // Active Controller
-  if (getIsStreetMode()) {
-    updateStreetNavigator(delta);
-    const speedEl = document.getElementById('street-speed');
-    if (speedEl) {
-      speedEl.innerText = getStreetTelemetry().speedKmH;
+  raf = 0;
+  if (disposed || fatalError || document.hidden) return;
+  rendering = true;
+  const renderGapMs = lastFrameAt === null ? null : time - lastFrameAt;
+  const frameIntervalMs = frameChain ? renderGapMs : null;
+  const simulationDelta = frameChain && renderGapMs !== null ? Math.min(renderGapMs / 1000, 0.05) : 1 / 60;
+  let controlsChanged = false;
+  try {
+    let changed = false;
+    if (profileRun && !profileRun.finishing) {
+      updateProfileCamera();
+      changed = true;
+    } else if (getIsStreetMode()) {
+      changed = updateStreetNavigator(simulationDelta);
+    } else if (getIsFlying()) {
+      changed = updateFlightLoop(camera, simulationDelta);
+    } else {
+      controlsChanged = controls.update();
     }
-  } else if (getIsFlying()) {
-    updateFlightLoop(camera);
-  } else {
-    controls.update();
+    camera.updateMatrixWorld();
+    const terrainChanged = updateTerrain(camera, renderer.domElement.clientHeight);
+    const shouldRender = dirty || changed || controlsChanged || terrainChanged || (continuous && ready);
+    dirty = false;
+    if (shouldRender) {
+      renderer.info.reset();
+      const submitStart = performance.now();
+      renderer.render(scene, camera);
+      const submitEnd = performance.now();
+      // Read before any await or later frame reset. render.calls is cumulative,
+      // whereas r185 render.drawCalls counts this frame's actual draws.
+      const info = renderer.info.render;
+      const frame = {
+        at: time, frameIntervalMs, renderGapMs,
+        cpuSubmitMs: submitEnd - submitStart,
+        drawCalls: info.drawCalls, triangles: info.triangles,
+        lines: info.lines, points: info.points, renderCalls: info.calls, gpuFrame: renderer.info.frame,
+      };
+      metrics.recordFrame(frame);
+      lastFrameAt = time;
+      if (sceneStatus === 'ready' && getTerrainState().ready) {
+        ready = true;
+        setLoader(false);
+      }
+      if (profileRun && !profileRun.finishing) advanceProfile(frame);
+    }
+  } catch (error) {
+    handleRenderError(error);
+  } finally {
+    rendering = false;
   }
-  renderer.render(scene, camera);
+  if (fatalError) return;
+  const keepRendering = controlsChanged || getStreetNeedsFrame() || getFlightNeedsFrame() ||
+    (continuous && ready) || (profileRun && !profileRun.finishing) || dirty;
+  frameChain = Boolean(keepRendering);
+  activity = document.hidden ? 'paused' : sceneStatus === 'error' ? 'error' :
+    sceneStatus !== 'ready' ? 'loading' : keepRendering ? 'active' : 'idle';
+  if (keepRendering) invalidate();
 }
 
-window.addEventListener('DOMContentLoaded', init);
+function updateDiagnostics() {
+  if (!renderer || !initialized) return;
+  const stats = getStats();
+  const fps = stats.fps === null ? activity === 'idle' ? 'Idle' : activity === 'paused' ? 'Paused' : '—' : stats.fps.toFixed(1);
+  text('hud-fps', fps);
+  text('render-status', fatalError ? 'Rendering stopped' : activity === 'idle' ? 'Idle · demand rendering' : activity === 'paused' ? 'Paused · background tab' : `${activity} · ${backendInfo.api}`);
+  text('frame-time', stats.frameIntervalMs.mean === null ? '—' : `${stats.frameIntervalMs.mean.toFixed(2)} ms (p95 ${stats.frameIntervalMs.p95.toFixed(2)})`);
+  text('cpu-time', stats.cpuSubmitMs.mean === null ? '—' : `${stats.cpuSubmitMs.mean.toFixed(2)} ms`);
+  text('gpu-time', stats.gpuMs.mean === null ? 'Unavailable / no recent sample' : `${stats.gpuMs.mean.toFixed(2)} ms · ${stats.gpuMs.samples} samples`);
+  text('draw-count', `${stats.drawCalls} draws · ${Math.round(stats.triangles).toLocaleString()} triangles`);
+  text('tile-status', `${stats.visibleTiles || 0} visible / ${stats.residentTiles || 0} resident · LOD ${stats.minLevel ?? '—'}–${stats.maxLevel ?? '—'}`);
+  text('building-status', `${stats.meshedBuildings || 0} visible mesh buildings · ${stats.buildingMeshParts || 0} roof/wall batches · ${(stats.buildingTriangles || 0).toLocaleString()} object triangles`);
+  updateGeometryControls(stats);
+  text('stream-status', `${stats.activeRequests || 0} active / ${stats.pendingRequests || 0} queued · ${((stats.bytesDownloaded || 0) / 1048576).toFixed(2)} MiB received`);
+  text('memory-status', `${((stats.residentBytes || 0) / 1048576).toFixed(1)} / ${((stats.cacheBudgetBytes || 0) / 1048576).toFixed(0)} MiB tile budget`);
+  text('allocation-status', `${(stats.rendererAllocatedBytes / 1048576).toFixed(1)} MiB renderer-tracked allocation estimate`);
+  const objectNotice = element('object-budget-notice');
+  if (objectNotice) {
+    const deferred = stats.deferredObjectTiles ?? 0;
+    objectNotice.hidden = deferred <= 0;
+    const budget = finite(stats.objectBudgetBytes) ? ` · ${(stats.objectBudgetBytes / 1048576).toFixed(1)} MiB object budget` : '';
+    objectNotice.textContent = deferred > 0
+      ? `Object detail limited by memory budget · ${deferred} tile${deferred === 1 ? '' : 's'} deferred${budget}. Terrain remains available.`
+      : '';
+  }
+  const speed = getStreetTelemetry().speedWorldUnits;
+  text('street-speed', (speed || 0).toFixed(1));
+}
+
+function getStats() {
+  const stream = getTerrainStats();
+  const status = document.hidden ? 'paused' : activity;
+  return {
+    ...metrics.snapshot({ activity: status }),
+    ...stream,
+    statisticsWindowMs: 2500,
+    backend, backendInfo, quality, layer, relief, buildingHeightFactor, crispBuildings, footprints, shadows, representation,
+    dpr: pixelRatio,
+    canvasWidth: renderer?.domElement.width ?? 0,
+    canvasHeight: renderer?.domElement.height ?? 0,
+    rendererAllocatedBytes: renderer?.info.memory.total ?? 0,
+    allocationNote: 'Tracked allocations, not total VRAM; tile and renderer estimates overlap.',
+    timestampQueries: timestampSampler?.supported ?? false,
+    stream,
+  };
+}
+
+function getTelemetrySample() {
+  const stats = getStats();
+  return {
+    sceneId: activeSceneData?.id ?? null,
+    sceneStatus,
+    backend,
+    quality,
+    layer,
+    canvas: { width: stats.canvasWidth, height: stats.canvasHeight, dpr: pixelRatio },
+    activity: stats.activity,
+    frames: stats.renderedFrames,
+    fps: stats.fps,
+    frameIntervalMs: stats.frameIntervalMs,
+    statisticsWindowMs: stats.statisticsWindowMs,
+    cpuSubmitMs: stats.cpuSubmitMs,
+    gpuMs: stats.gpuMs,
+    gpuSampleFrame: stats.gpuSampleFrame,
+    gpuSamplesTotal: stats.gpuSamplesTotal,
+    drawCalls: stats.drawCalls,
+    triangles: stats.triangles,
+    rendererAllocatedBytes: stats.rendererAllocatedBytes,
+    stream: stats.stream,
+    error: diagnosticError,
+  };
+}
+
+function onVisibilityChange() {
+  if (document.hidden) {
+    cancelAnimationFrame(raf);
+    raf = 0;
+    frameChain = false;
+    activity = 'paused';
+    cancelProfile('Profile cancelled because the tab became hidden');
+  } else {
+    frameChain = false;
+    invalidate();
+  }
+  updateDiagnostics();
+}
+
+function profile({ frames = 120, warmupFrames = 30 } = {}) {
+  if (!ready || fatalError) return Promise.reject(new Error('Load a scene before profiling.'));
+  if (profileRun) return Promise.reject(new Error('An orbit profile is already running.'));
+  if (layer === 'prediction') return Promise.reject(new Error('Switch to a 3D geometry layer before running an orbit profile.'));
+  if (document.hidden) return Promise.reject(new Error('Keep this tab visible while profiling.'));
+  if (!Number.isInteger(frames) || frames < 8 || frames > 600 ||
+      !Number.isInteger(warmupFrames) || warmupFrames < 0 || warmupFrames > 120) {
+    return Promise.reject(new Error('Use 8–600 measured frames and 0–120 warmup frames.'));
+  }
+  stopNavigation();
+  const bounds = getTerrainBounds();
+  const saved = {
+    position: camera.position.clone(), quaternion: camera.quaternion.clone(), target: controls.target.clone(),
+    enabled: controls.enabled, damping: controls.enableDamping,
+  };
+  controls.enabled = false;
+  controls.enableDamping = false;
+  frameChain = false;
+  for (const control of document.querySelectorAll('[data-profile-freeze]')) control.disabled = true;
+  text('profile-result', 'Running deterministic orbit; quality and DPR frozen…');
+  return new Promise((resolve, reject) => {
+    profileRun = {
+      frames, warmupFrames, index: 0, bounds, saved, resolve, reject,
+      metrics: new FrameMetrics(600), measuredGpuFrames: new Set(), startedAt: performance.now(), measuring: false,
+      streamStart: getTerrainStats(),
+      sceneId: activeSceneData.id, revision: getTerrainState().manifest?.revision,
+      sourceSize: { width: source.width, height: source.height }, finishing: false,
+      configuration: { backend, adapter: backendInfo.adapter, quality, dpr: pixelRatio, layer, relief, footprints, shadows, representation,
+        canvasWidth: renderer.domElement.width, canvasHeight: renderer.domElement.height },
+    };
+    invalidate();
+  });
+}
+
+function updateProfileCamera() {
+  const run = profileRun;
+  run.measuring = run.index >= run.warmupFrames;
+  if (run.index === run.warmupFrames) run.measureStartedAt = performance.now();
+  const step = run.measuring ? run.index - run.warmupFrames : 0;
+  const angle = (step / run.frames) * Math.PI * 2;
+  const span = Math.max(run.bounds.width, run.bounds.depth);
+  controls.target.set(0, (run.bounds.minY + run.bounds.maxY) / 2, 0);
+  camera.position.set(Math.cos(angle) * span * 0.75, run.bounds.maxY + span * 0.65, Math.sin(angle) * span * 0.75);
+  camera.lookAt(controls.target);
+}
+
+function advanceProfile(frame) {
+  const run = profileRun;
+  if (run.measuring) {
+    run.metrics.recordFrame(frame);
+    run.measuredGpuFrames.add(frame.gpuFrame);
+  }
+  run.index++;
+  if (run.index < run.frames + run.warmupFrames) return;
+  run.finishing = true;
+  void finishProfile(run);
+}
+
+async function finishProfile(run) {
+  await timestampSampler?.drain();
+  await timestampSampler?.drain();
+  if (profileRun !== run) return;
+  const result = {
+    name: 'deterministic-orbit-v1',
+    sceneId: run.sceneId,
+    revision: run.revision,
+    sourceSize: run.sourceSize,
+    configuration: run.configuration,
+    warmupFrames: run.warmupFrames,
+    measuredFrames: run.metrics.renderedFrames,
+    elapsedMs: performance.now() - run.measureStartedAt,
+    metrics: run.metrics.snapshot({ windowMs: Infinity, activity: 'active' }),
+    streamStart: run.streamStart,
+    streamEnd: getTerrainStats(),
+    note: 'Display-paced orbit, not maximum GPU throughput. GPU samples are periodic. Streaming may refine during the run.',
+  };
+  restoreProfile(run);
+  telemetry?.record('benchmark', result);
+  const fps = result.metrics.fps;
+  text('profile-result', `${result.measuredFrames} measured frames · ${fps === null ? 'FPS unavailable' : `${fps.toFixed(1)} display-paced FPS`} · export diagnostics for full results.`);
+  run.resolve(result);
+}
+
+function restoreProfile(run) {
+  camera.position.copy(run.saved.position);
+  camera.quaternion.copy(run.saved.quaternion);
+  controls.target.copy(run.saved.target);
+  controls.enabled = run.saved.enabled;
+  controls.enableDamping = run.saved.damping;
+  profileRun = null;
+  for (const control of document.querySelectorAll('[data-profile-freeze]')) control.disabled = false;
+  controls.update();
+  frameChain = false;
+  invalidate();
+}
+
+function cancelProfile(reason) {
+  if (!profileRun) return;
+  const run = profileRun;
+  restoreProfile(run);
+  text('profile-result', reason);
+  telemetry?.record('event', { event: 'profile-cancelled', reason });
+  run.reject(new Error(reason));
+}
+
+function exportTelemetry() {
+  if (!telemetry) return;
+  const blob = new Blob([telemetry.exportJSON()], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = `depthwizard-render-${telemetry.sessionId}.json`;
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function disposeApp() {
+  if (disposed) return;
+  disposed = true;
+  ready = false;
+  cancelAnimationFrame(raf);
+  clearInterval(diagnosticTimer);
+  telemetry?.stop();
+  sceneAbort?.abort();
+  inspectAbort?.abort();
+  transectAbort?.abort();
+  uploadAbort?.abort();
+  resizeObserver?.disconnect();
+  controls?.dispose();
+  disposeTerrain();
+  terrainInitialized = false;
+  renderer?.dispose();
+}
+
+window.__depthwizard = {
+  get ready() { return ready; },
+  get error() { return appError; },
+  get renderer() { return renderer; },
+  get scene() { return scene; },
+  get camera() { return camera; },
+  get controls() { return controls; },
+  get backend() { return backend; },
+  get telemetry() { return telemetry; },
+  invalidate,
+  getStats,
+  getState: () => ({
+    ...activeSceneData, sceneData: activeSceneData, source, sceneStatus,
+    ...getTerrainState(), terrain: getTerrainState(), ready, error: appError,
+  }),
+  loadScene,
+  setQuality,
+  setLayer: (mode) => {
+    if (profileRun) throw new Error('Layer is frozen during the orbit profile.');
+    if (!setLayer) throw new Error('Renderer is not initialized.');
+    setLayer(mode);
+  },
+  profile,
+  focusBuilding,
+  getBuildingBounds,
+  focusTree,
+  getCrownCandidates,
+  getTerrainHeight,
+  pickTerrainRay,
+};
+
+function start() {
+  window.addEventListener('pagehide', disposeApp, { once: true });
+  void init().catch((error) => {
+    if (!initialized) handleRenderError(error);
+    else if (!appError) showError(error);
+    setLoader(false);
+  });
+}
+if (document.readyState === 'loading') window.addEventListener('DOMContentLoaded', start, { once: true });
+else start();
+
+if (import.meta.hot) import.meta.hot.dispose(disposeApp);

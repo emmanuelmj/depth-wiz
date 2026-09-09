@@ -21,7 +21,7 @@ def export_displacement_png(d_rel: np.ndarray, output_path: str) -> str:
 def export_metric_geotiff(
     output_path: str,
     z_metric: np.ndarray,
-    bounds: Tuple[float, float, float, float] = (72.5012, 23.0114, 72.5428, 23.0456),
+    bounds: Tuple[float, float, float, float],
     crs: str = "EPSG:4326"
 ) -> str:
     """

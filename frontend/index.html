@@ -5,7 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>DepthWizard — ISRO PS-26175 Command Center</title>
   <link rel="stylesheet" href="/src/styles/theme.css">
-  <link rel="stylesheet" href="/src/styles/cityBuilderHUD.css">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🛰️</text></svg>">
 </head>
 <body>
@@ -14,7 +13,7 @@
     <!-- LOADING OVERLAY -->
     <div id="scene-loader" class="scene-loader">
       <div class="spinner"></div>
-      <div>⟳ Generating 3D Terrain...</div>
+      <div id="scene-loader-message" role="status">Loading source terrain…</div>
     </div>
 
     <!-- TOP COMMAND BAR -->
@@ -32,7 +31,7 @@
           <span class="telemetry-value val-cyan" id="hud-coord">—</span>
         </div>
         <div class="telemetry-item">
-          <span class="telemetry-label">ELEV (ASL):</span>
+          <span class="telemetry-label" id="hud-elev-label">HEIGHT:</span>
           <span class="telemetry-value" id="hud-elev">—</span>
         </div>
         <div class="telemetry-item">
@@ -41,12 +40,16 @@
         </div>
         <div class="telemetry-item">
           <span class="telemetry-label">FPS:</span>
-          <span class="telemetry-value fps-counter" id="hud-fps">0</span>
+          <span class="telemetry-value fps-counter" id="hud-fps">—</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="telemetry-label">API:</span>
+          <span class="telemetry-value val-cyan" id="hud-backend">Initializing</span>
         </div>
       </div>
 
       <div class="top-actions">
-        <button id="btn-open-benchmarks" class="btn-secondary">📊 Benchmarks</button>
+        <button id="btn-open-benchmarks" class="btn-secondary">Dataset validation</button>
       </div>
     </header>
 
@@ -57,21 +60,64 @@
       <aside class="sidebar-panel">
 
         <!-- ① SATELLITE IMAGE INGESTION (Hero Feature) -->
-        <div>
-          <div class="section-title">Satellite Image Ingestion</div>
-          <div id="upload-dropzone" class="upload-dropzone upload-dropzone-hero">
+        <details class="panel-details" id="import-panel">
+          <summary>Import an image or height dataset</summary>
+        <form id="upload-form">
+          <div id="upload-dropzone" class="upload-dropzone" role="button" tabindex="0" aria-label="Choose optical satellite image">
             <div class="upload-icon-row">🛰️ &nbsp; 📤</div>
-            <div class="upload-hero-title">Drop Any Satellite Tile</div>
-            <div class="upload-sub">Drop 1 image (Optical) or 2 images (Optical + Depth Map)</div>
-            <input type="file" id="file-input" style="display:none;" accept=".png,.jpg,.jpeg,.tif,.tiff" multiple>
+            <div class="upload-hero-title">Choose or drop the optical image</div>
+            <div class="upload-sub">Optical only uses the configured height model. No mock fallback.</div>
           </div>
-          <!-- Status row below dropzone -->
-          <div class="upload-status-row">
-            <span id="upload-status-dot" style="display:none; width:7px; height:7px; border-radius:50%; background:#00FFA3; flex-shrink:0;"></span>
-            <span id="upload-status-msg" style="color:#64748B; font-family:var(--font-mono); font-size:10px;">Ready for upload</span>
-            <span id="upload-filename" style="color:#94A3B8; font-family:var(--font-mono); font-size:10px; margin-left:auto; max-width:120px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></span>
+          <input type="file" id="file-input" hidden aria-label="Optical image" accept=".png,.jpg,.jpeg,.tif,.tiff">
+          <p id="upload-filename" class="diagnostic-note">No optical file selected</p>
+          <label class="form-field" for="height-file-input">Optional aligned height raster
+            <input type="file" id="height-file-input" accept=".png,.tif,.tiff" aria-label="Aligned height raster">
+          </label>
+          <div id="height-options" hidden>
+            <label class="form-field" for="height-encoding">Explicit height encoding
+              <select id="height-encoding">
+                <option value="">Choose encoding — never guessed</option>
+                <option value="png16-normalized">Normalized uint16 PNG (known range)</option>
+                <option value="png16-metres">PNG16 samples in metres (value = m)</option>
+                <option value="png16-centimetres">PNG16 samples in centimetres (value / 100 = m)</option>
+                <option value="png16-relative">PNG16 native relative samples (unitless)</option>
+                <option value="float32">Float32 TIFF (native units)</option>
+              </select>
+            </label>
+            <label id="height-units-field" class="form-field" for="height-units" hidden>Declared native output units
+              <select id="height-units">
+                <option value="">Choose native units</option>
+                <option value="m">Metres (m)</option>
+                <option value="relative">Relative (unitless)</option>
+              </select>
+            </label>
+            <div id="height-range-options" class="height-range" hidden>
+              <label class="form-field" for="height-min">Native minimum
+                <input id="height-min" type="number" step="any" placeholder="Known minimum">
+              </label>
+              <label class="form-field" for="height-max">Native maximum
+                <input id="height-max" type="number" step="any" placeholder="Known maximum">
+              </label>
+            </div>
+            <label class="form-field" for="height-product">Declared height product
+              <select id="height-product">
+                <option value="rDSM">Local / relative surface (rDSM)</option>
+                <option value="DSM">Absolute surface (DSM; datum declared by uploader)</option>
+                <option value="AGL">Height above ground (AGL)</option>
+              </select>
+            </label>
+            <p class="diagnostic-note">For normalized relative PNGs, declare range 0–1 and relative units. Equal min/max values declare a flat raster. Inputs must already align; no scale or georeference is guessed. Calibration is not independently verified.</p>
+            <button id="btn-clear-height" type="button" class="btn-secondary">Remove height raster</button>
           </div>
-        </div>
+          <label class="form-field" for="height-gsd">Known optical GSD in metres/pixel (optional)
+            <input id="height-gsd" type="number" step="any" min="0" placeholder="Leave blank when unknown">
+          </label>
+          <p class="diagnostic-note">Applies to optical-only uploads too. Use the resolution of this image, not a sensor's advertised resolution before resizing.</p>
+          <p class="diagnostic-note">Georeferenced optical GeoTIFFs can use a terrain reference. A plain image predicts height above local ground, not mountain elevation.</p>
+          <button id="btn-upload" type="submit" class="btn-primary full-width">Upload &amp; load source terrain</button>
+          <p id="upload-status-msg" class="diagnostic-note" role="status" aria-live="polite">Ready for upload</p>
+        </form>
+        </details>
 
         <!-- ② ACTIVE 3D SCENE CARD (Anchor + Reset) -->
         <div>
@@ -79,8 +125,8 @@
           <div id="active-scene-card" class="preset-card active" style="cursor:default;">
             <div class="preset-icon" id="active-scene-icon">🏙️</div>
             <div class="preset-info">
-              <div class="preset-name" id="active-scene-name">Urban Core (Tile DC_03_26)</div>
-              <div class="preset-sub" id="active-scene-sub">45.0m – 87.6m · AGL: 42.6m</div>
+              <div class="preset-name" id="active-scene-name">Loading source scene…</div>
+              <div class="preset-sub" id="active-scene-sub">Measurements unavailable until loaded</div>
             </div>
           </div>
           <button id="btn-reset-default-scene" class="btn-secondary" style="width:100%; margin-top:6px; font-size:11px;">
@@ -88,54 +134,126 @@
           </button>
         </div>
 
-        <!-- ③ SCENE TELEMETRY -->
-        <div>
-          <div class="section-title">Scene Telemetry</div>
+        <section aria-label="Rendering settings">
+          <div class="section-title">Terrain Reconstruction</div>
+          <label class="form-field" for="representation-select">Geometry source
+            <select id="representation-select" data-profile-freeze>
+              <option value="terrain" selected>Ground + building meshes (no canopy)</option>
+              <option value="canopy">Ground + buildings + tree canopy</option>
+              <option value="structured">Heightfield reconstruction (diagnostic)</option>
+              <option value="surface">Original height surface (diagnostic)</option>
+            </select>
+          </label>
+          <p id="representation-status" class="diagnostic-note"></p>
+          <p id="reconstruction-summary" class="reconstruction-summary" role="status"></p>
+          <p id="segmentation-status" class="diagnostic-note" role="status"></p>
+          <div class="section-title">Tree Identification</div>
+          <p id="tree-summary" class="reconstruction-summary" role="status">Tree evidence is unavailable until the scene loads.</p>
+          <p id="tree-evidence" class="diagnostic-note"></p>
+          <div class="section-title">Render Quality</div>
+          <label class="form-field" for="quality-select">Tile and resolution budget
+            <select id="quality-select" data-profile-freeze>
+              <option value="low">Low (16 visible tiles)</option>
+              <option value="balanced" selected>Balanced (32 visible tiles)</option>
+              <option value="high">High (64 visible tiles)</option>
+            </select>
+          </label>
+          <p id="resolution-detail" class="diagnostic-note">Initializing canvas</p>
+          <div class="render-options">
+            <label><input id="footprints-toggle" type="checkbox" data-profile-freeze> Show detected object boundaries</label>
+            <label><input id="shadows-toggle" type="checkbox" data-profile-freeze> Optional shadows (costly)</label>
+            <label><input id="continuous-render" type="checkbox" data-profile-freeze> Continuous rendering</label>
+          </div>
+          <label class="form-field" for="relief-slider">Relief exaggeration
+            <input id="relief-slider" type="range" min="0.1" max="3" step="0.1" value="1" data-profile-freeze>
+          </label>
+          <span id="relief-val" class="diagnostic-note">1.0× (visual only)</span>
+          <label class="form-field" for="building-height-slider">Building height above foundation
+            <input id="building-height-slider" type="range" min="0.5" max="3" step="0.1" value="2" data-profile-freeze>
+          </label>
+          <span id="building-height-val" class="diagnostic-note">2.0× (buildings only; predicted metres unchanged)</span>
+          <label><input id="building-crisp-toggle" type="checkbox" checked data-profile-freeze> Planar architectural roofs (visual approximation)</label>
+          <p id="height-scale-status" class="diagnostic-note" role="status"></p>
+        </section>
+
+        <!-- ③ SCENE PROVENANCE -->
+        <details class="panel-details">
+          <summary>Source, model and limitations</summary>
           <div id="scene-stats-panel" class="stats-panel">
             <div style="color:#64748B; padding:8px 0; text-align:center; font-size:11px;">Loading...</div>
           </div>
-        </div>
+          <p id="scene-warnings" class="diagnostic-note warning-text" role="status"></p>
+        </details>
 
         <!-- ④ SURFACE SHADER -->
         <div>
           <div class="section-title">Surface Shader</div>
           <div class="layer-controls">
-            <button class="layer-btn active" data-mode="optical">Optical</button>
-            <button class="layer-btn" data-mode="heatmap">Heatmap</button>
-            <button class="layer-btn" data-mode="wireframe">Wireframe</button>
+            <button class="layer-btn active" data-mode="optical" data-profile-freeze>Optical</button>
+            <button class="layer-btn" data-mode="shaded" data-profile-freeze>Geometry</button>
+            <button id="layer-prediction" class="layer-btn" data-mode="prediction" disabled data-profile-freeze>Source prediction map (2D)</button>
+            <button id="layer-height" class="layer-btn" data-mode="heatmap" data-profile-freeze>Display height</button>
+            <button class="layer-btn" data-mode="slope" data-profile-freeze>Slope</button>
+            <button class="layer-btn" data-mode="wireframe" data-profile-freeze>Wireframe</button>
+            <button id="layer-canopy" class="layer-btn" data-mode="canopy" disabled data-profile-freeze>Tree canopy</button>
           </div>
+          <p id="surface-data-legend" class="diagnostic-note" role="status" hidden></p>
+          <p id="tree-legend" class="diagnostic-note" hidden>
+            <span class="tree-explicit">Green: tree-class evidence.</span>
+            <span class="tree-possible">Amber: possible raised-vegetation canopy.</span>
+            Crosses mark estimated treetops, not verified individual trees.
+          </p>
         </div>
 
         <!-- 3B. 3D NAVIGATION MODE -->
         <div>
           <div class="section-title">Navigation Mode</div>
           <div class="layer-controls">
-            <button id="btn-mode-orbit" class="layer-btn active" title="Aerial overview for LiDAR and transects">🛰️ Orbit</button>
-            <button id="btn-mode-street" class="layer-btn" title="First-person WASD street navigation">🚗 Street</button>
+            <button id="btn-mode-orbit" class="layer-btn active" title="Aerial overview" data-profile-freeze>🛰️ Orbit</button>
+            <button id="btn-mode-street" class="layer-btn" title="WASD navigation above the sampled surface" data-profile-freeze>Surface walk</button>
           </div>
         </div>
 
         <!-- 4. AUTONOMOUS DRONE FLIGHT -->
         <div>
-          <div class="section-title">Autonomous Drone</div>
-          <button id="btn-drone-flight" class="btn-primary" style="width:100%;">
-            <span>▶</span> CINEMATIC FLIGHT
+          <div class="section-title">Flight Navigation</div>
+          <button id="btn-drone-flight" class="btn-primary full-width" data-profile-freeze>
+            Keyboard flight
           </button>
         </div>
 
         <!-- ⑥ ANALYSIS TOOLS -->
         <div>
-          <div class="section-title">Analysis & Geodesy Tools</div>
-          <button id="btn-sample-transect" class="btn-secondary" style="width:100%; margin-bottom:6px;">
-            📈 2D Elevation Transect
-          </button>
-          <button id="btn-toggle-gcp" class="btn-secondary" style="width:100%; margin-bottom:6px;">
-            🎯 Live GCP Calibration
-          </button>
-          <button id="btn-download-geotiff" class="btn-secondary" style="width:100%;">
-            💾 Download GIS GeoTIFF
+          <div class="section-title">Analysis Tools</div>
+          <button id="btn-sample-transect" class="btn-secondary" style="width:100%;">
+            📈 2D Cross-Section Transect
           </button>
         </div>
+
+        <details class="panel-details" aria-label="Rendering diagnostics">
+          <summary>Performance and diagnostics</summary>
+          <div id="render-stats-panel" class="stats-panel">
+            <div class="stat-row"><span class="stat-label">Frame interval</span><span id="frame-time" class="stat-value">—</span></div>
+            <div class="stat-row"><span class="stat-label">CPU submit</span><span id="cpu-time" class="stat-value">—</span></div>
+            <div class="stat-row"><span class="stat-label">GPU time</span><span id="gpu-time" class="stat-value">Unavailable</span></div>
+            <div id="draw-count">No draws yet</div>
+            <div id="tile-status">No terrain tiles yet</div>
+            <div id="building-status">No replacement building meshes yet</div>
+            <div id="stream-status">No tile requests yet</div>
+            <div id="memory-status">No tile allocations yet</div>
+            <div id="allocation-status">No renderer allocations yet</div>
+          </div>
+          <p id="object-budget-notice" class="diagnostic-note warning-text" role="status" hidden></p>
+          <p id="gpu-timing-note" class="diagnostic-note"></p>
+          <p class="diagnostic-note">Memory is a tracked allocation estimate, not total VRAM or GPU utilization. CPU submit time is not GPU execution time.</p>
+          <div class="diagnostic-actions">
+            <button id="btn-profile" class="btn-secondary" data-profile-freeze>Short orbit profile</button>
+            <button id="btn-export-telemetry" class="btn-secondary">Export JSON</button>
+          </div>
+          <p id="profile-result" class="diagnostic-note" role="status"></p>
+          <p class="diagnostic-note">Diagnostics transport: <span id="telemetry-status">Waiting</span></p>
+          <p id="telemetry-detail" class="diagnostic-note"></p>
+        </details>
 
       </aside>
 
@@ -143,22 +261,32 @@
       <main class="viewport-center">
         <canvas id="three-canvas"></canvas>
 
-        <!-- CITY-BUILDER 2D HUD (shown for optical.jpg / optical.png uploads) -->
-        <div id="city-builder-hud"></div>
+        <div class="renderer-banner" aria-live="polite">
+          <strong id="render-status">Initializing renderer</strong>
+          <span id="backend-detail">Checking the actual graphics backend…</span>
+        </div>
+        <div id="scene-error" class="scene-error" role="alert" hidden>
+          <p id="scene-error-message"></p>
+          <button id="btn-retry-scene" class="btn-secondary">Retry scene load</button>
+          <button id="btn-view-source" class="btn-secondary">View original height data instead</button>
+        </div>
 
         <div class="viewport-overlay-controls">
           <button id="btn-reset-cam" class="hud-btn">🎯 Reset View</button>
+          <button id="btn-focus-building" class="hud-btn" disabled data-profile-freeze>Focus a mesh building</button>
+          <button id="btn-focus-tree" class="hud-btn" disabled data-profile-freeze>Focus a crown candidate</button>
         </div>
 
         <!-- FLIGHT CONTROL HINT BAR -->
         <div id="flight-hint" class="flight-hint" style="display:none;">
-          <span class="hint-key">↑</span> Forward
-          <span class="hint-key">↓</span> Back
+          <span class="hint-key">W / ↑</span> Forward
+          <span class="hint-key">S / ↓</span> Back
+          <span class="hint-key">A / D</span> Strafe
           <span class="hint-key">← →</span> Turn
           <span class="hint-key">Space</span> Up
           <span class="hint-key">Ctrl</span> Down
           <span class="hint-key">Q / E</span> Pitch
-          <span style="margin-left:12px; opacity:0.5;">Click ⏸ to exit</span>
+          <span style="margin-left:12px; opacity:0.5;">Stop flight to return to orbit</span>
         </div>
 
         <!-- FIRST-PERSON CROSSHAIR RETICLE -->
@@ -169,7 +297,7 @@
         <!-- FIRST-PERSON STREET DRIVE HUD -->
         <div id="street-hud" class="street-hud" style="display: none;">
           <div class="street-hud-pill">
-            <span class="hud-badge-tag">🚗 STREET DRIVE</span>
+            <span class="hud-badge-tag">SURFACE WALK · APPROXIMATE LOD</span>
             <div id="street-lock-status" class="lock-status-badge unlocked">
               <span class="lock-icon">🔓</span>
               <span id="lock-hint-text">Click 3D view to lock cursor & look</span>
@@ -183,17 +311,7 @@
               <span class="key-sep">·</span>
               <span class="key-k">Esc</span> Unlock
             </div>
-            <div class="speed-stat">Speed: <span id="street-speed" style="color: #00FFA3; font-weight: 700;">0</span> km/h</div>
-          </div>
-        </div>
-
-        <!-- LIVE GCP CALIBRATION HUD BANNER -->
-        <div id="gcp-hud-banner" class="street-hud" style="display:none; bottom:30px; left:50%; transform:translateX(-50%);">
-          <div class="street-hud-pill" style="display:flex; align-items:center; gap:12px; padding:10px 16px; background:rgba(15,23,42,0.92); border:1px solid rgba(0,242,254,0.4); border-radius:30px; box-shadow:0 8px 32px rgba(0,0,0,0.5);">
-            <span class="hud-badge-tag" style="background:rgba(0, 242, 254, 0.2); color:#00F2FE; font-weight:700;">🎯 GCP CALIBRATION</span>
-            <span id="gcp-status-text" style="font-size:11px; color:#E2E8F0;">Click terrain point to drop GCP reference (0 points set)</span>
-            <button id="btn-apply-gcp" class="btn-primary" style="padding:4px 12px; font-size:11px; display:none;">Apply Fit</button>
-            <button id="btn-cancel-gcp" class="btn-secondary" style="padding:4px 10px; font-size:11px;">Done</button>
+            <div class="speed-stat">Speed: <span id="street-speed" style="color: #00FFA3; font-weight: 700;">0</span> world units/s</div>
           </div>
         </div>
 
@@ -208,13 +326,14 @@
             <span>📈 2D Elevation Profile Transect</span>
           </div>
           <div class="drawer-controls">
-            <div class="drawer-stat">Length: <span id="drawer-stat-dist">0 m</span></div>
-            <div class="drawer-stat">Min: <span id="drawer-stat-min">0 m</span></div>
-            <div class="drawer-stat">Max: <span id="drawer-stat-max">0 m</span></div>
-            <div class="drawer-stat" style="color:#00FFA3">Max AGL: <span id="drawer-stat-agl" style="color:#00FFA3">0 m</span></div>
+            <div class="drawer-stat">Length: <span id="drawer-stat-dist">Unavailable</span></div>
+            <div class="drawer-stat">Min: <span id="drawer-stat-min">Unavailable</span></div>
+            <div class="drawer-stat">Max: <span id="drawer-stat-max">Unavailable</span></div>
+            <div class="drawer-stat" style="color:#00FFA3">Max AGL: <span id="drawer-stat-agl" style="color:#00FFA3">Unavailable</span></div>
             <button id="btn-close-drawer" class="drawer-close">&times;</button>
           </div>
         </div>
+        <p id="drawer-note" class="diagnostic-note"></p>
         <div class="chart-wrapper">
           <canvas id="profileChartCanvas"></canvas>
         </div>
@@ -224,74 +343,20 @@
 
     <!-- BENCHMARKS MODAL -->
     <div id="benchmarkModal" class="modal-backdrop">
-      <div class="modal-content" style="max-width: 720px;">
+      <div class="modal-content">
         <div class="modal-header">
           <div class="modal-title">
-            <span>🏆 ISRO Validation Scorecard & GAMUS Held-Out Benchmarks</span>
+            <span>Recorded Dataset Validation</span>
           </div>
           <button id="btn-close-modal" class="drawer-close">&times;</button>
         </div>
         <div class="modal-body">
-          <div style="font-size:12px; font-weight:600; color:#00F2FE; margin-bottom:8px; text-transform:uppercase; letter-spacing:0.5px;">
-            1. GAMUS Held-Out Scientific Evaluation (Multi-City Aerial LiDAR Ground Truth)
-          </div>
-          <table class="benchmark-table" style="margin-bottom:18px;">
-            <thead>
-              <tr>
-                <th>Evaluation Setting</th>
-                <th>RMSE (m)</th>
-                <th>MAE (m)</th>
-                <th>Pearson r</th>
-                <th>Model Architecture & Calibration</th>
-              </tr>
-            </thead>
-            <tbody id="gamus-tbody">
-              <tr>
-                <td style="color:#FFFFFF;font-weight:600;">Urban Held-Out (All Cities)</td>
-                <td class="metric-pill" style="color:#00FFA3;">4.37 m</td>
-                <td>3.17 m</td>
-                <td>0.61</td>
-                <td>Depth-Anything-V2 + GAMUS Fine-Tuned</td>
-              </tr>
-              <tr>
-                <td style="color:#FFFFFF;font-weight:600;">Washington DC Urban</td>
-                <td class="metric-pill">5.61 m</td>
-                <td>4.25 m</td>
-                <td>0.65</td>
-                <td>High-density structures</td>
-              </tr>
-              <tr>
-                <td style="color:#FFFFFF;font-weight:600;">New York City Urban</td>
-                <td class="metric-pill">5.27 m</td>
-                <td>4.00 m</td>
-                <td>0.53</td>
-                <td>High-rise skyscrapers</td>
-              </tr>
-              <tr>
-                <td style="color:#FFFFFF;font-weight:600;">Hilly Terrain (Asheville)</td>
-                <td class="metric-pill" style="color:#00FFA3;">3.08 m</td>
-                <td>2.43 m</td>
-                <td>0.99</td>
-                <td>SRTM 30m AWS Skadi Baseline Fusion</td>
-              </tr>
-              <tr>
-                <td style="color:#FFFFFF;font-weight:600;">2-Point GCP In-Viewer Refit</td>
-                <td class="metric-pill" style="color:#00FFA3; font-weight:700;">1.86 m</td>
-                <td>1.32 m</td>
-                <td>0.65</td>
-                <td>Live RANSAC Least-Squares Re-calibration</td>
-              </tr>
-            </tbody>
-          </table>
-
-          <div style="font-size:12px; font-weight:600; color:#94A3B8; margin-bottom:8px; text-transform:uppercase; letter-spacing:0.5px;">
-            2. Stratified Scene Evaluations
-          </div>
+          <p id="benchmark-note" style="opacity:.75;font-size:.85rem;margin:0 0 .75rem 0;"></p>
           <table class="benchmark-table">
             <thead>
               <tr>
                 <th>Landscape Tile</th>
-                <th>Dynamic Range</th>
+                <th>Within 3 m</th>
                 <th>RMSE (m)</th>
                 <th>MAE (m)</th>
                 <th>Pearson r</th>
@@ -300,7 +365,7 @@
             <tbody id="benchmark-tbody"></tbody>
           </table>
           <div style="margin-top:14px; font-size:11px; color:#64748B; font-family:monospace;">
-            * Evaluated on held-out test splits without cherry-picking. Supported by AWS SRTM 30m terrain baseline.
+            Only results returned by the validation API are shown. Missing metrics remain unavailable.
           </div>
         </div>
       </div>

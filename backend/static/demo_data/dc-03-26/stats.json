@@ -1,0 +1,61 @@
+{
+ "engine_used": "vitb @ cpu (vitb-v1)",
+ "model": {
+  "model": "vitb",
+  "run": "vitb-v1",
+  "checkpoint": "checkpoints/vitb-v1-best.pt",
+  "checkpoint_sha256": "72ee34f129b6ebb73ae539dd296173d13380bc05eb8b3930bd09551f9173d161",
+  "device": "cpu",
+  "params_m": 97.5,
+  "output_provenance": {
+   "product": "AGL",
+   "units": "m",
+   "optical_sha256": "391be00bff964e4c69d2a679cb1f39b1ff172b1c93f387f0351a70c99acdcfcc",
+   "native_raster_sha256": "0e9ed60bc86ed73f05133f78fe86b244bd5483ba978afc6ccc9b01ef5317a066",
+   "reproduction": "Every float32 source sample exactly matches fresh inference from this checkpoint and displayed RGB, using window=518, stride=259, batch_size=2, TTA=false, CPU float32.",
+   "accuracy_note": "Reproducing model output establishes its encoding and provenance, not ground-truth accuracy."
+  }
+ },
+ "width": 1024,
+ "height": 1024,
+ "units": "m",
+ "product": "AGL",
+ "surface_is_agl": true,
+ "calibrated": false,
+ "label": "Monocular predicted above-ground height (metres), not surveyed terrain",
+ "height_encoding": {
+  "encoding": "png16-normalized",
+  "scale": 32.64833068847656,
+  "offset": 0.0,
+  "units": "m"
+ },
+ "warnings": [
+  "Original numeric samples are unchanged. Legacy relative/unverified metadata was corrected after exact reproduction with the recorded height checkpoint.",
+  "Heights are model-predicted AGL, not absolute elevations or surveyed truth.",
+  "Ground sampling distance remains unknown; pixel spacing is not physical crown spacing."
+ ],
+ "georeferenced": false,
+ "crs": null,
+ "gsd_m": null,
+ "gsd_source": null,
+ "bounds_wgs84": null,
+ "elevation_stats": {
+  "product": "AGL",
+  "calibrated": false,
+  "min_m": 0.0,
+  "max_m": 32.64833068847656,
+  "mean_m": 10.591480255126953,
+  "ground_base_m": 0.0,
+  "dtm": {
+   "error": "not georeferenced"
+  }
+ },
+ "optical_file": "optical.png",
+ "disp_file": "disp_16bit.png",
+ "agl_file": "agl_cm.png",
+ "dsm_file": "rdsm_relative.tif",
+ "timing_s": {
+  "model": 23.23,
+  "total": 23.74
+ }
+}
