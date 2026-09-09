@@ -1,115 +1,111 @@
-import * as THREE from 'three';
+import { MathUtils, Vector3 } from 'three/webgpu';
+import { getTerrainBounds, getTerrainHeight } from './terrain.js';
 
-// ─── STATE ────────────────────────────────────────────────────────────────────
-let flying   = false;
-let yawDeg   = 0;   // horizontal heading in degrees
-let pitchDeg = -18; // looking slightly downward (drone tilt)
-let prevTime = performance.now();
+let flying = false;
+let yaw = 0;
+let pitch = 0;
+let invalidate = () => {};
+const keys = new Set();
+const direction = new Vector3();
+const forward = new Vector3();
+const right = new Vector3();
+const flightKeys = new Set([
+  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyW', 'KeyA', 'KeyS', 'KeyD',
+  'KeyQ', 'KeyE', 'Space', 'ControlLeft', 'ControlRight', 'ShiftLeft', 'ShiftRight',
+]);
 
-// Held keys
-const KEYS = new Set();
-
-// ─── KEY LISTENERS ────────────────────────────────────────────────────────────
-function onKeyDown(e) {
-  KEYS.add(e.code);
-  // Prevent page scroll for arrow keys only when flying
-  if (flying && ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)) {
-    e.preventDefault();
-  }
+function clearKeys() {
+  keys.clear();
+  invalidate();
 }
-function onKeyUp(e) { KEYS.delete(e.code); }
 
-// ─── PUBLIC API ───────────────────────────────────────────────────────────────
+function onVisibilityChange() {
+  if (document.hidden) clearKeys();
+}
+
+function onKeyDown(event) {
+  if (event.target?.closest?.('input, select, textarea, [contenteditable="true"]')) return;
+  if (!flightKeys.has(event.code)) return;
+  event.preventDefault();
+  keys.add(event.code);
+  invalidate();
+}
+
+function onKeyUp(event) {
+  if (keys.delete(event.code)) invalidate();
+}
+
+export function configureFlight(onInvalidate) {
+  invalidate = onInvalidate;
+}
+
 export function toggleFlight(camera, controls, onStateChange) {
   flying = !flying;
-
+  keys.clear();
   if (flying) {
-    // Derive initial yaw from current camera look direction
-    const dir = new THREE.Vector3();
-    camera.getWorldDirection(dir);
-    yawDeg   = THREE.MathUtils.radToDeg(Math.atan2(-dir.x, -dir.z));
-    pitchDeg = -18;
-    prevTime = performance.now();
-
+    camera.getWorldDirection(direction);
+    yaw = Math.atan2(-direction.x, -direction.z);
+    pitch = Math.asin(MathUtils.clamp(direction.y, -1, 1));
     controls.enabled = false;
     window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup',   onKeyUp);
-
-    // Show control hint
-    const hint = document.getElementById('flight-hint');
-    if (hint) hint.style.display = 'flex';
-
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', clearKeys);
+    document.addEventListener('visibilitychange', onVisibilityChange);
   } else {
-    controls.enabled = true;
-    KEYS.clear();
     window.removeEventListener('keydown', onKeyDown);
-    window.removeEventListener('keyup',   onKeyUp);
-
-    // Restore camera up & hide hint
+    window.removeEventListener('keyup', onKeyUp);
+    window.removeEventListener('blur', clearKeys);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
     camera.up.set(0, 1, 0);
     camera.rotation.order = 'XYZ';
-    const hint = document.getElementById('flight-hint');
-    if (hint) hint.style.display = 'none';
+    camera.getWorldDirection(direction);
+    const bounds = getTerrainBounds();
+    controls.target.copy(camera.position).addScaledVector(direction, Math.min(bounds.width, bounds.depth) * 0.25);
+    controls.enabled = true;
+    controls.update();
   }
-
-  if (onStateChange) onStateChange(flying);
+  const hint = document.getElementById('flight-hint');
+  if (hint) hint.style.display = flying ? 'flex' : 'none';
+  onStateChange?.(flying);
+  invalidate();
 }
 
 export function getIsFlying() { return flying; }
+export function getFlightNeedsFrame() {
+  if (!flying) return false;
+  for (const key of keys) if (key !== 'ShiftLeft' && key !== 'ShiftRight') return true;
+  return false;
+}
 
-// ─── PER-FRAME UPDATE (called from renderLoop) ────────────────────────────────
-export function updateFlightLoop(camera) {
-  if (!flying) return;
-
-  const now   = performance.now();
-  const delta = Math.min((now - prevTime) / 1000, 0.05); // cap at 50 ms
-  prevTime = now;
-
-  const MOVE_SPD = 22;  // units / second forward/back
-  const YAW_SPD  = 75;  // degrees / second rotation
-  const ALT_SPD  = 14;  // units / second up/down
-
-  // ── Rotation (yaw) ──────────────────────────────────────────────────────────
-  if (KEYS.has('ArrowLeft'))  yawDeg = (yawDeg + YAW_SPD  * delta) % 360;
-  if (KEYS.has('ArrowRight')) yawDeg = (yawDeg - YAW_SPD  * delta + 360) % 360;
-
-  // Optional pitch look with Q / E
-  if (KEYS.has('KeyQ')) pitchDeg = Math.min(pitchDeg + 40 * delta,  35);
-  if (KEYS.has('KeyE')) pitchDeg = Math.max(pitchDeg - 40 * delta, -70);
-
-  // ── Apply rotation to camera (YXZ Euler = FPS-style) ───────────────────────
-  camera.rotation.order = 'YXZ';
-  camera.rotation.y = THREE.MathUtils.degToRad(yawDeg);
-  camera.rotation.x = THREE.MathUtils.degToRad(pitchDeg);
-  camera.rotation.z = 0;
-
-  // ── Movement vectors (horizontal plane) ─────────────────────────────────────
-  const yR = THREE.MathUtils.degToRad(yawDeg);
-  const fwd = new THREE.Vector3(-Math.sin(yR), 0, -Math.cos(yR));  // forward
-  // right = fwd × up
-  const right = new THREE.Vector3(Math.cos(yR), 0, -Math.sin(yR));
-
-  if (KEYS.has('ArrowUp'))   camera.position.addScaledVector(fwd,   MOVE_SPD * delta);
-  if (KEYS.has('ArrowDown')) camera.position.addScaledVector(fwd,  -MOVE_SPD * delta);
-
-  // ── Altitude  (Space = ascend, Ctrl = descend; also Shift+Arrow Up/Down) ────
-  const goUp   = KEYS.has('Space') || (KEYS.has('ShiftLeft') && KEYS.has('ArrowUp'));
-  const goDown = KEYS.has('ControlLeft') || KEYS.has('ControlRight') ||
-                 (KEYS.has('ShiftLeft') && KEYS.has('ArrowDown'));
-
-  if (goUp)   camera.position.y += ALT_SPD * delta;
-  if (goDown) camera.position.y -= ALT_SPD * delta;
-
-  // ── Safety clamp & Voxel Collision ──────────────────────────────────────────
-  camera.position.y = Math.min(200, camera.position.y);
-  camera.position.x = Math.max(-49, Math.min(49, camera.position.x));
-  camera.position.z = Math.max(-49, Math.min(49, camera.position.z));
-
-  // Downward raycast to prevent flying through solid voxel buildings
-  const raycaster = new THREE.Raycaster(camera.position, new THREE.Vector3(0, -1, 0));
-  // Import getTerrainMesh at top of file, or just rely on scene children if available
-  // To avoid circular dependencies, we'll just keep a hard floor of 2 for now,
-  // but if we were to add it, we'd check against terrainGroup.
-  // Actually, for a pure simulation, clipping lets you inspect tight alleys!
-  camera.position.y = Math.max(1.5, camera.position.y);
+export function updateFlightLoop(camera, delta = 1 / 60) {
+  if (!flying) return false;
+  const dt = Math.min(Math.max(delta, 0), 0.05);
+  const bounds = getTerrainBounds();
+  const span = Math.min(bounds.width, bounds.depth);
+  const moveSpeed = span * 0.22 * (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 1.8 : 1);
+  const x = camera.position.x, y = camera.position.y, z = camera.position.z;
+  const oldYaw = yaw, oldPitch = pitch;
+  if (keys.has('ArrowLeft')) yaw += 1.3 * dt;
+  if (keys.has('ArrowRight')) yaw -= 1.3 * dt;
+  if (keys.has('KeyQ')) pitch = Math.min(pitch + 0.7 * dt, 0.7);
+  if (keys.has('KeyE')) pitch = Math.max(pitch - 0.7 * dt, -1.3);
+  forward.set(-Math.sin(yaw), 0, -Math.cos(yaw));
+  right.set(Math.cos(yaw), 0, -Math.sin(yaw));
+  direction.set(0, 0, 0);
+  if (keys.has('ArrowUp') || keys.has('KeyW')) direction.add(forward);
+  if (keys.has('ArrowDown') || keys.has('KeyS')) direction.sub(forward);
+  if (keys.has('KeyD')) direction.add(right);
+  if (keys.has('KeyA')) direction.sub(right);
+  if (direction.lengthSq() > 0) camera.position.addScaledVector(direction.normalize(), moveSpeed * dt);
+  if (keys.has('Space')) camera.position.y += span * 0.14 * dt;
+  if (keys.has('ControlLeft') || keys.has('ControlRight')) camera.position.y -= span * 0.14 * dt;
+  camera.position.x = MathUtils.clamp(camera.position.x, -bounds.width * 0.499, bounds.width * 0.499);
+  camera.position.z = MathUtils.clamp(camera.position.z, -bounds.depth * 0.499, bounds.depth * 0.499);
+  const ground = getTerrainHeight(camera.position.x, camera.position.z);
+  const clearance = Math.max(0.5, span * 0.015);
+  if (ground !== null) camera.position.y = Math.max(ground + clearance, camera.position.y);
+  camera.position.y = Math.min(bounds.maxY + Math.max(bounds.width, bounds.depth) * 2, camera.position.y);
+  camera.rotation.set(pitch, yaw, 0, 'YXZ');
+  return x !== camera.position.x || y !== camera.position.y || z !== camera.position.z ||
+    oldYaw !== yaw || oldPitch !== pitch;
 }

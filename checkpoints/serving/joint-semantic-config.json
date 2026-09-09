@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "model": {
+    "id": "depthwizard/chmv2-in3-gamus-joint",
+    "revision": "24db1faca8c3cecfb9d3eec08226ed81c4f32b9aa5b75d793fd1fc8ae1cfb93d",
+    "architecture": "HeightNetJoint",
+    "license": "DINOv3 License, August 19 2025; trained derivative",
+    "license_verified": true,
+    "mapping_source": "DepthWizard training GAMUS-7 shared land-cover head; others, ground, low vegetation, building, water, road, tree"
+  },
+  "class_mapping_verified": true,
+  "class_map": {
+    "0": "unknown",
+    "1": "ground",
+    "2": "vegetation",
+    "3": "building",
+    "4": "water",
+    "5": "road",
+    "6": "tree"
+  },
+  "expected_seg_classes": 7,
+  "checkpoint_sha256": "24db1faca8c3cecfb9d3eec08226ed81c4f32b9aa5b75d793fd1fc8ae1cfb93d",
+  "model_config_sha256": "07d888c4c13d7be3be4ed304aef11807662a7f92ef6fc1f468c1d899563c6bdc",
+  "confidence_threshold": 0.65,
+  "quality_status": "Experimental integration; labelled subset evaluation is not formal promotion approval"
+}

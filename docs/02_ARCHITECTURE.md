@@ -2,7 +2,7 @@
 
 ## Pipeline
 ```
-Satellite Image -> AI Depth Engine -> Metric Calibrator -> SQLite + File Storage -> 3D WebGL Viewport
+Satellite Image -> Height Processing -> SQLite + File Storage -> Tiled WebGPU Viewport
 ```
 1. **Depth Engine:** Monocular depth model produces a raw relative height map
    from the RGB image.
@@ -11,8 +11,14 @@ Satellite Image -> AI Depth Engine -> Metric Calibrator -> SQLite + File Storage
    scaling `Z_metric = s * d_rel + t`.
 3. **Storage:** Scene metadata, elevation stats, benchmark scores, and point
    annotations are persisted in SQLite; raster/texture files live on disk.
-4. **3D Viewport:** Loads the height map and optical texture, displaces a
-   plane mesh on the GPU, and renders a flyable terrain at 60 FPS.
+4. **3D Viewport:** Fetches a revisioned tile manifest, loads a coarse overview,
+   and refines visible height/color tiles within a screen-space and memory
+   budget. Shared shaders displace the grid on the GPU. The actual WebGPU or
+   compatibility backend and measured frame timings are displayed.
+
+The current renderer uses the streaming contract described in
+`07_FRONTEND_IMPLEMENTATION.md`. The older single-texture examples below are
+background architecture, not a requirement to preload full-resolution imagery.
 
 ## Block Diagram
 ```
@@ -41,9 +47,9 @@ Satellite Image -> AI Depth Engine -> Metric Calibrator -> SQLite + File Storage
 ```
 
 ## Design Notes
-- **GPU vertex displacement:** The height map is loaded as a texture and the
-  GPU displaces mesh vertices in the vertex shader — avoids building the mesh
-  on the CPU.
+- **GPU vertex displacement:** Native height tiles are loaded as textures and
+  the GPU displaces a reusable grid. Image-derived building footprints are
+  batched, and repeated canopy proxies use instancing.
 - **Texture draping:** The optical RGB image is applied as the color map in
   the fragment shader over the displaced geometry.
 - **Contract-first:** Frontend and backend communicate only through the JSON

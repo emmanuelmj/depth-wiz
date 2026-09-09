@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 # Vendors the DepthWizard training code (model wrappers + sliding-window inference) into backend/ml as a package.
-# Usage: scripts/sync_ml.sh [/path/to/depthwizard/training]
+# Usage: scripts/sync_ml.sh [/path/to/depthwizard/training] [--illumination-only]
 set -euo pipefail
 SRC="${1:-../depthwizard/training}"
 DST="$(dirname "$0")/../backend/ml"
 mkdir -p "$DST/hrch"
+if [[ "${2:-}" == "--illumination-only" ]]; then
+  cp "$SRC/illumination.py" "$DST/"
+  echo "synced shared RGB illumination augmentation"
+  exit 0
+fi
 cp "$SRC/model.py" "$SRC/infer.py" "$SRC/fp32tail.py" "$DST/"
+cp "$SRC/illumination.py" "$DST/"
 cp "$SRC/hrch/__init__.py" "$SRC/hrch/backbone.py" "$SRC/hrch/dpt_head.py" "$SRC/hrch/LICENSE" "$DST/hrch/"
 # flat script imports -> package-relative imports
 sed -i 's/^from fp32tail import /from .fp32tail import /; s/^            from hrch import /            from .hrch import /' "$DST/model.py"

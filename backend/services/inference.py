@@ -68,33 +68,48 @@ def resolve_strategy(requested_mode: str, has_cuda: bool) -> str:
 
 
 def run_depth_inference(image_path: Path, output_dir: Path, strategy: Optional[str] = None,
-                        tta: bool = False) -> Dict[str, Any]:
+                        tta: bool = False, gsd_m: Optional[float] = None) -> Dict[str, Any]:
     """
     Single-view height pipeline:
       1. decode input (PNG/JPG/GeoTIFF/GAMUS .h5) -> RGB; read georeferencing if present
       2. AGL (height above ground, metres) from the fine-tuned DepthWizard model (GPU if available, else CPU;
-         'remote' strategy proxies to another machine). Falls back to a heuristic texture engine ONLY so the 3D
-         viewer keeps working - that fallback is flagged and carries no accuracy claim.
+         'remote' strategy proxies to another machine). A missing/failed model is an explicit failure,
+         never a synthetic surface masquerading as inference.
       3. georeferenced: coarse DTM (Copernicus GLO-30) resampled to the image grid, DSM = DTM + AGL, GeoTIFF with
          the input CRS. Non-georeferenced: relative DSM (rDSM) = AGL.
       4. exports for the viewer: optical.png, disp_16bit.png (+ true min/max so it decodes to metres), agl_cm.png
     """
     from backend.services import dem as demsvc
-    from backend.services import height_model
+    from backend.services import height_model, semantic_model
+    from backend.services.scene_source import finite_number
 
     output_dir.mkdir(parents=True, exist_ok=True)
     mode = strategy or CURRENT_ACTIVE_STRATEGY
+    if mode not in ("auto", "cpu", "cuda", "remote"):
+        raise ValueError("Unsupported inference strategy")
     t0 = time.time()
 
     rgb_arr = demsvc.read_rgb(image_path)
     H, W = rgb_arr.shape[:2]
     Image.fromarray(rgb_arr).save(output_dir / "optical.png")
     georef = demsvc.read_georef(image_path)
+    if gsd_m is not None and (not finite_number(gsd_m, positive=True) or gsd_m > 100_000):
+        raise ValueError("gsd_m must be finite and positive (at most 100000)")
+    measured_gsd = georef.get("gsd_m")
+    if measured_gsd and gsd_m is not None and not np.isclose(measured_gsd, gsd_m, rtol=0.02, atol=0):
+        raise ValueError("Supplied GSD disagrees with optical raster georeferencing")
+    gsd = measured_gsd or gsd_m
 
     # --- 1. AGL -------------------------------------------------------------------------------------------
     agl: Optional[np.ndarray] = None
+    joint_prediction = None
+    joint = semantic_model.configured_provider() == "joint"
     engine_used, model_info = "", height_model.info()
-    if mode == "remote" and REMOTE_GPU_URL:
+    if mode == "remote" and not REMOTE_GPU_URL:
+        raise RuntimeError("Remote inference requested but no remote backend is configured")
+    if mode == "remote" and joint:
+        raise RuntimeError("The remote endpoint does not provide source-bound joint land-cover predictions")
+    if mode == "remote":
         try:
             import json as _json
             import urllib.request
@@ -105,24 +120,33 @@ def run_depth_inference(image_path: Path, output_dir: Path, strategy: Optional[s
                 agl = np.array(_json.loads(resp.read().decode())["agl_m"], dtype=np.float32)
             engine_used = f"remote ({REMOTE_GPU_URL})"
         except Exception as e:  # noqa: BLE001
-            print(f"[inference] remote GPU failed ({e}); using local model")
-    if agl is None and mode != "heuristic":
-        agl = height_model.predict_agl(rgb_arr, tta=tta)
+            raise RuntimeError(f"Remote height inference failed: {type(e).__name__}") from e
+    if agl is None:
+        if joint:
+            from backend.services import joint_semantics
+            agl, classes, confidence, semantic_metadata = joint_semantics.predict_products(rgb_arr, tta=tta)
+        else:
+            agl = height_model.predict_agl(rgb_arr, tta=tta)
         model_info = height_model.info()
         if agl is not None:
             engine_used = f"{model_info.get('model')} @ {model_info.get('device')} ({model_info.get('run')})"
-    calibrated = agl is not None
     if agl is None:
-        d_rel = _predict_cpu_feature_engine(rgb_arr)
-        pseudo = d_rel * 30.0  # arbitrary relief for visualisation only
-        agl = compute_agl(pseudo, estimate_ground(pseudo, footprint_pixels=32))
-        engine_used = "heuristic-fallback (NO ML MODEL LOADED: " + str(model_info.get("error", "unknown")) + ")"
-    agl = np.clip(np.nan_to_num(agl, nan=0.0), 0.0, None).astype(np.float32)
+        raise RuntimeError("Height model unavailable: " + str(model_info.get("error", "no prediction returned")))
+    if agl.shape != (H, W) or not np.isfinite(agl).all():
+        raise RuntimeError("Height model returned a non-finite or incorrectly aligned raster")
+    agl = np.clip(agl, 0.0, None).astype(np.float32)
+    if joint:
+        joint_prediction = joint_semantics.save_products(
+            output_dir, rgb_arr, agl, classes, confidence, semantic_metadata, tta=tta)
     t_model = time.time() - t0
 
     # --- 2. terrain ---------------------------------------------------------------------------------------
     dtm, dtm_meta = demsvc.fetch_dtm(georef, (H, W)) if georef["georeferenced"] else (None, {"error": "not georeferenced"})
-    gsd = georef.get("gsd_m") or 0.5
+    warnings = []
+    if not gsd:
+        warnings.append("Ground sampling distance is unknown; no metric slope or horizontal distances are available.")
+    if dtm is not None and not gsd:
+        raise RuntimeError("Terrain fusion requires a known ground sampling distance")
     if dtm is not None:
         # GLO-30 is a ~30 m *surface* model (TanDEM-X: includes building/canopy mass), so adding full AGL on top
         # would double-count. Frequency fusion instead: GLO-30 supplies everything coarser than ~30 m, our
@@ -135,52 +159,66 @@ def run_depth_inference(image_path: Path, output_dir: Path, strategy: Optional[s
         dtm_meta["fusion"] = "GLO-30 low-pass (>30 m) + predicted AGL high-pass (<30 m)"
         product, surface = "DSM", dsm
         tif_path = output_dir / "dsm_metric.tif"
-        demsvc.write_geotiff(tif_path, dsm, georef, description="Digital Surface Model (m, EGM2008): Copernicus GLO-30 low-pass + predicted sub-30 m structure")
+        native_file = demsvc.write_geotiff(tif_path, dsm, georef, description="Digital Surface Model (m, EGM2008): Copernicus GLO-30 low-pass + predicted sub-30 m structure")
         demsvc.write_geotiff(output_dir / "dtm_metric.tif", terrain, georef, description="Implied terrain (m, EGM2008) = DSM - predicted AGL")
         demsvc.write_geotiff(output_dir / "agl_metric.tif", agl, georef, description="Predicted height above ground (m)")
     else:
         dsm = None
         product, surface = "rDSM", agl
         tif_path = output_dir / "rdsm_relative.tif"
-        demsvc.write_geotiff(tif_path, agl, georef if georef["georeferenced"] else {}, description="Relative DSM = predicted height above local ground (m)")
+        native_file = demsvc.write_geotiff(tif_path, agl, georef if georef["georeferenced"] else {}, description="Relative DSM = predicted height above local ground (estimated m, not absolute elevation)")
+        warnings.append("No absolute terrain calibration; surface is model-estimated height above local ground.")
 
     # --- 3. viewer assets ---------------------------------------------------------------------------------
     s_min, s_max = float(np.nanmin(surface)), float(np.nanmax(surface))
-    if s_max - s_min < 1e-3:
-        s_max = s_min + 1.0
-    export_displacement_png((surface - s_min) / (s_max - s_min), str(output_dir / "disp_16bit.png"))
+    span = s_max - s_min
+    export_displacement_png((surface - s_min) / span if span else np.zeros_like(surface), str(output_dir / "disp_16bit.png"))
     Image.fromarray(np.clip(np.round(agl * 100.0), 0, 65534).astype(np.uint16)).save(output_dir / "agl_cm.png")
-    slope = demsvc.slope_degrees(surface, gsd)
+    slope = demsvc.slope_degrees(surface, gsd) if gsd else None
 
     stats = {
         "product": product,
-        "calibrated": calibrated,
+        "calibrated": dtm is not None,
         "min_m": round(s_min, 1),
         "max_m": round(s_max, 1),
         "mean_m": round(float(surface.mean()), 1),
         "ground_base_m": round(float(np.nanmin(terrain)), 1) if dtm is not None else 0.0,
-        "max_building_agl_m": round(float(agl.max()), 1),
-        "predicted_building_agl_m": round(float(np.percentile(agl, 98)), 1),
-        "built_up_fraction": round(float((agl > 2.0).mean()), 3),
-        "mean_slope_deg": round(float(slope.mean()), 2),
+        "max_agl_m": round(float(agl.max()), 1),
+        "p98_agl_m": round(float(np.percentile(agl, 98)), 1),
+        "above_2m_fraction": round(float((agl > 2.0).mean()), 3),
+        "mean_slope_deg": round(float(slope.mean()), 2) if slope is not None else None,
         "dtm": dtm_meta,
     }
     result = {
         "engine_used": engine_used,
-        "model": {k: model_info.get(k) for k in ("model", "run", "checkpoint", "device", "params_m")},
+        "model": {k: model_info.get(k) for k in ("model", "run", "checkpoint", "checkpoint_sha256", "model_config_sha256",
+                                                "device", "params_m", "seg_classes")},
         "width": W,
         "height": H,
         "georeferenced": georef["georeferenced"],
         "crs": georef.get("crs"),
-        "gsd_m": round(gsd, 3),
+        "gsd_m": gsd,
+        "gsd_source": ("georeferencing" if measured_gsd else "uploader-declared") if gsd else None,
         "bounds_wgs84": georef.get("bounds_wgs84"),
         "elevation_stats": stats,
         "optical_file": "optical.png",
         "disp_file": "disp_16bit.png",
         "agl_file": "agl_cm.png",
-        "dsm_file": tif_path.name,
+        "dsm_file": Path(native_file).name if native_file else None,
+        "agl_native_file": "agl_metric.tif" if dtm is not None else (Path(native_file).name if native_file else None),
+        "surface_is_agl": dtm is None,
+        "units": "m",
+        "product": product,
+        "calibrated": dtm is not None,
+        "label": ("Model/DEM fused surface estimate (metres, EGM2008)" if dtm is not None
+                  else "Model-estimated AGL (metres; no absolute terrain calibration)"),
+        "warnings": warnings,
+        "height_encoding": {"encoding": "png16-normalized", "scale": span, "offset": s_min, "units": "m"},
+        "native_stats": {"min": s_min, "max": s_max, "mean": float(surface.mean()), "units": "m"},
         "timing_s": {"model": round(t_model, 2), "total": round(time.time() - t0, 2)},
     }
+    if joint_prediction is not None:
+        result["semantic_prediction"] = joint_prediction
     (output_dir / "stats.json").write_text(json.dumps(result, indent=1, default=str))
     return result
 
@@ -211,4 +249,3 @@ def _predict_cpu_feature_engine(rgb_arr: np.ndarray) -> np.ndarray:
     d_clean = np.array(im_final, dtype=np.float32) / 255.0
 
     return d_clean.astype(np.float32)
-

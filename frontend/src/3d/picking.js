@@ -1,38 +1,46 @@
-import * as THREE from 'three';
+import { Raycaster, Vector2 } from 'three/webgpu';
+import { pickTerrainRay } from './terrain.js';
 
-const raycaster = new THREE.Raycaster();
-const mouse = new THREE.Vector2();
+const raycaster = new Raycaster();
+const pointer = new Vector2();
 
-export function pickTerrainPixel(event, camera, targets, canvas) {
-  if (!targets || !camera || !canvas) return null;
-
+export function pickTerrainPixel(event, camera, canvas) {
+  if (!camera || !canvas) return null;
   const rect = canvas.getBoundingClientRect();
-  mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-  mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+  if (!rect.width || !rect.height) return null;
+  pointer.set(
+    ((event.clientX - rect.left) / rect.width) * 2 - 1,
+    -((event.clientY - rect.top) / rect.height) * 2 + 1,
+  );
+  if (Math.abs(pointer.x) > 1 || Math.abs(pointer.y) > 1) return null;
+  camera.updateMatrixWorld();
+  raycaster.setFromCamera(pointer, camera);
+  return pickTerrainRay(raycaster.ray);
+}
 
-  raycaster.setFromCamera(mouse, camera);
-  const targetList = Array.isArray(targets) ? targets.filter(Boolean) : [targets];
-  const intersects = raycaster.intersectObjects(targetList, false);
-
-  if (intersects.length > 0) {
-    const hit = intersects[0];
-    let px, py;
-
-    if (hit.uv) {
-      px = Math.floor(THREE.MathUtils.clamp(hit.uv.x * 1024, 0, 1023));
-      py = Math.floor(THREE.MathUtils.clamp((1.0 - hit.uv.y) * 1024, 0, 1023));
-    } else {
-      // Direct world coordinate projection for 100x100 plane [-50, 50]
-      px = Math.floor(THREE.MathUtils.clamp(((hit.point.x + 50) / 100.0) * 1024, 0, 1023));
-      py = Math.floor(THREE.MathUtils.clamp(((hit.point.z + 50) / 100.0) * 1024, 0, 1023));
+export function setupTerrainPicking(canvas, onPick) {
+  let start = null;
+  const cancel = () => { start = null; };
+  canvas.addEventListener('pointerdown', (event) => {
+    if (!event.isPrimary || event.button !== 0 || start) {
+      cancel();
+      return;
     }
-
-    return {
-      point: hit.point,
-      uv: hit.uv || { u: (hit.point.x + 50) / 100, v: (hit.point.z + 50) / 100 },
-      pixel: { x: px, y: py }
-    };
-  }
-
-  return null;
+    start = { id: event.pointerId, x: event.clientX, y: event.clientY, dragged: false };
+  });
+  canvas.addEventListener('pointermove', (event) => {
+    if (start && event.pointerId === start.id &&
+        Math.hypot(event.clientX - start.x, event.clientY - start.y) > 5) {
+      start.dragged = true;
+    }
+  });
+  canvas.addEventListener('pointerup', (event) => {
+    const isClick = start && event.pointerId === start.id && !start.dragged &&
+      Math.hypot(event.clientX - start.x, event.clientY - start.y) <= 5;
+    cancel();
+    if (isClick) onPick(event);
+  });
+  canvas.addEventListener('pointercancel', cancel);
+  window.addEventListener('blur', cancel);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) cancel(); });
 }

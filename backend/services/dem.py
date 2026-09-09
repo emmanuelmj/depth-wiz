@@ -1,9 +1,9 @@
-"""Georeferencing + terrain: reads GeoTIFF metadata, fetches a coarse DTM (Copernicus GLO-30) for the footprint,
-resamples it to the image grid and produces DSM = DTM + AGL. Everything degrades gracefully without rasterio/network.
+"""Read georeferencing and an aligned coarse Copernicus GLO-30 surface reference.
 
-Copernicus DEM GLO-30 is open (CC-BY-like, ESA/Airbus) and served as 1x1 degree COGs from a public S3 bucket, so no
-API key is needed. Vertical RMSE ~2-4 m, much better than SRTM (~6-9 m) - and the DTM error dominates absolute-DSM
-error, so this choice matters more than most model tweaks.
+GLO-30 includes canopy/building mass; it is not surveyed bare earth. The inference
+service combines its broad relief with predicted local AGL without adding that
+mass twice. Missing reference data is reported in metadata, never guessed from
+RGB brightness. Public S3 COGs require no API key.
 """
 from __future__ import annotations
 
@@ -156,15 +156,15 @@ def fetch_dtm(georef: Dict[str, Any], shape: Tuple[int, int]) -> Tuple[Optional[
             s_.close()
 
 
-def write_geotiff(path: Path, arr: np.ndarray, georef: Dict[str, Any], nodata: float = -9999.0,
-                  description: str = "") -> Optional[str]:
+def write_geotiff(path: Path, arr: np.ndarray, georef: Dict[str, Any], nodata: Optional[float] = -9999.0,
+                  description: str = "", units: str = "m") -> Optional[str]:
     """float32 raster with the input's CRS/transform (or no georeferencing for rDSM). Returns the path written."""
     if not have_rasterio():
         np.save(path.with_suffix(".npy"), arr.astype(np.float32))
         return str(path.with_suffix(".npy"))
     import rasterio
 
-    data = np.where(np.isfinite(arr), arr, nodata).astype(np.float32)
+    data = (arr.astype(np.float32) if nodata is None else np.where(np.isfinite(arr), arr, nodata).astype(np.float32))
     kw = dict(driver="GTiff", height=arr.shape[0], width=arr.shape[1], count=1, dtype="float32", nodata=nodata,
               compress="deflate", predictor=3, tiled=True, blockxsize=256, blockysize=256)
     if georef.get("georeferenced"):
@@ -173,7 +173,7 @@ def write_geotiff(path: Path, arr: np.ndarray, georef: Dict[str, Any], nodata: f
         dst.write(data, 1)
         if description:
             dst.set_band_description(1, description)
-        dst.update_tags(SOURCE="DepthWizard single-view height estimation", UNITS="metres")
+        dst.update_tags(SOURCE="DepthWizard height surface", UNITS="metres" if units == "m" else "relative")
     return str(path)
 
 
