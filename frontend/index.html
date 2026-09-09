@@ -8,7 +8,7 @@
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🛰️</text></svg>">
 </head>
 <body>
-  <div id="app-container">
+  <div id="app-container" data-panel-open="true">
 
     <!-- LOADING OVERLAY -->
     <div id="scene-loader" class="scene-loader">
@@ -16,245 +16,259 @@
       <div id="scene-loader-message" role="status">Loading source terrain…</div>
     </div>
 
-    <!-- TOP COMMAND BAR -->
     <header class="top-bar">
       <div class="brand-section">
-        <span class="isro-badge">ISRO · SAC</span>
-        <div class="pulse-dot"></div>
-        <h1 class="app-title" style="margin-left: 8px;">DEPTHWIZARD</h1>
-        <span class="app-subtitle">PS-26175 // V1.0</span>
+        <button id="btn-toggle-panel" class="icon-button" type="button" aria-label="Hide controls" aria-controls="workspace-panel" aria-expanded="true" title="Show or hide controls" data-profile-freeze>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="13" rx="1.5"/><path d="M8 4v12"/></svg>
+        </button>
+        <h1 class="app-title">DepthWizard</h1>
+        <span class="app-subtitle">SIH 26175</span>
       </div>
 
-      <div class="telemetry-strip">
+      <span id="inspection-hint" class="header-hint">Select a point to inspect its source heights</span>
+      <div id="header-inspection" class="telemetry-strip" aria-label="Selected source point" hidden>
         <div class="telemetry-item">
-          <span class="telemetry-label">COORD:</span>
-          <span class="telemetry-value val-cyan" id="hud-coord">—</span>
+          <span class="telemetry-label">Point</span>
+          <span class="telemetry-value" id="hud-coord"></span>
         </div>
         <div class="telemetry-item">
-          <span class="telemetry-label" id="hud-elev-label">HEIGHT:</span>
-          <span class="telemetry-value" id="hud-elev">—</span>
+          <span class="telemetry-label" id="hud-elev-label">Height</span>
+          <span class="telemetry-value" id="hud-elev"></span>
         </div>
         <div class="telemetry-item">
-          <span class="telemetry-label">AGL:</span>
-          <span class="telemetry-value val-emerald" id="hud-agl">—</span>
-        </div>
-        <div class="telemetry-item">
-          <span class="telemetry-label">FPS:</span>
-          <span class="telemetry-value fps-counter" id="hud-fps">—</span>
-        </div>
-        <div class="telemetry-item">
-          <span class="telemetry-label">API:</span>
-          <span class="telemetry-value val-cyan" id="hud-backend">Initializing</span>
+          <span class="telemetry-label">AGL</span>
+          <span class="telemetry-value" id="hud-agl"></span>
         </div>
       </div>
 
       <div class="top-actions">
-        <button id="btn-open-benchmarks" class="btn-secondary">Dataset validation</button>
+        <button id="btn-import-image" class="btn-primary" type="button" data-profile-freeze>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v10m-4-6 4-4 4 4M4 13v4h12v-4"/></svg>
+          Import image
+        </button>
       </div>
     </header>
 
-    <!-- MAIN VIEWPORT -->
     <div class="viewport-body">
-
-      <!-- LEFT SIDEBAR -->
-      <aside class="sidebar-panel">
-
-        <!-- ① SATELLITE IMAGE INGESTION (Hero Feature) -->
-        <details class="panel-details" id="import-panel">
-          <summary>Import an image or height dataset</summary>
-        <form id="upload-form">
-          <div id="upload-dropzone" class="upload-dropzone" role="button" tabindex="0" aria-label="Choose optical satellite image">
-            <div class="upload-icon-row">🛰️ &nbsp; 📤</div>
-            <div class="upload-hero-title">Choose or drop the optical image</div>
-            <div class="upload-sub">Optical only uses the configured height model. No mock fallback.</div>
-          </div>
-          <input type="file" id="file-input" hidden aria-label="Optical image" accept=".png,.jpg,.jpeg,.tif,.tiff">
-          <p id="upload-filename" class="diagnostic-note">No optical file selected</p>
-          <label class="form-field" for="height-file-input">Optional aligned height raster
-            <input type="file" id="height-file-input" accept=".png,.tif,.tiff" aria-label="Aligned height raster">
-          </label>
-          <div id="height-options" hidden>
-            <label class="form-field" for="height-encoding">Explicit height encoding
-              <select id="height-encoding">
-                <option value="">Choose encoding — never guessed</option>
-                <option value="png16-normalized">Normalized uint16 PNG (known range)</option>
-                <option value="png16-metres">PNG16 samples in metres (value = m)</option>
-                <option value="png16-centimetres">PNG16 samples in centimetres (value / 100 = m)</option>
-                <option value="png16-relative">PNG16 native relative samples (unitless)</option>
-                <option value="float32">Float32 TIFF (native units)</option>
-              </select>
-            </label>
-            <label id="height-units-field" class="form-field" for="height-units" hidden>Declared native output units
-              <select id="height-units">
-                <option value="">Choose native units</option>
-                <option value="m">Metres (m)</option>
-                <option value="relative">Relative (unitless)</option>
-              </select>
-            </label>
-            <div id="height-range-options" class="height-range" hidden>
-              <label class="form-field" for="height-min">Native minimum
-                <input id="height-min" type="number" step="any" placeholder="Known minimum">
-              </label>
-              <label class="form-field" for="height-max">Native maximum
-                <input id="height-max" type="number" step="any" placeholder="Known maximum">
-              </label>
-            </div>
-            <label class="form-field" for="height-product">Declared height product
-              <select id="height-product">
-                <option value="rDSM">Local / relative surface (rDSM)</option>
-                <option value="DSM">Absolute surface (DSM; datum declared by uploader)</option>
-                <option value="AGL">Height above ground (AGL)</option>
-              </select>
-            </label>
-            <p class="diagnostic-note">For normalized relative PNGs, declare range 0–1 and relative units. Equal min/max values declare a flat raster. Inputs must already align; no scale or georeference is guessed. Calibration is not independently verified.</p>
-            <button id="btn-clear-height" type="button" class="btn-secondary">Remove height raster</button>
-          </div>
-          <label class="form-field" for="height-gsd">Known optical GSD in metres/pixel (optional)
-            <input id="height-gsd" type="number" step="any" min="0" placeholder="Leave blank when unknown">
-          </label>
-          <p class="diagnostic-note">Applies to optical-only uploads too. Use the resolution of this image, not a sensor's advertised resolution before resizing.</p>
-          <p class="diagnostic-note">Georeferenced optical GeoTIFFs can use a terrain reference. A plain image predicts height above local ground, not mountain elevation.</p>
-          <button id="btn-upload" type="submit" class="btn-primary full-width">Upload &amp; load source terrain</button>
-          <p id="upload-status-msg" class="diagnostic-note" role="status" aria-live="polite">Ready for upload</p>
-        </form>
-        </details>
-
-        <!-- ② ACTIVE 3D SCENE CARD (Anchor + Reset) -->
-        <div>
-          <div class="section-title">Active 3D Scene</div>
-          <div id="active-scene-card" class="preset-card active" style="cursor:default;">
-            <div class="preset-icon" id="active-scene-icon">🏙️</div>
-            <div class="preset-info">
-              <div class="preset-name" id="active-scene-name">Loading source scene…</div>
-              <div class="preset-sub" id="active-scene-sub">Measurements unavailable until loaded</div>
+      <button id="panel-backdrop" class="panel-backdrop" type="button" tabindex="-1" aria-label="Close controls" hidden></button>
+      <aside id="workspace-panel" class="sidebar-panel" aria-labelledby="workspace-panel-title">
+        <div class="panel-heading">
+          <h2 id="workspace-panel-title" class="sr-only">Scene controls</h2>
+          <div id="active-scene-card" class="scene-context">
+            <svg class="scene-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 8 9-5 9 5-9 5-9-5Zm0 5 9 5 9-5M3 18l9 5 9-5"/></svg>
+            <div class="scene-context-text">
+              <div id="active-scene-name" class="scene-name">Opening scene</div>
+              <div id="active-scene-sub" class="scene-range">Source heights will appear here</div>
             </div>
           </div>
-          <button id="btn-reset-default-scene" class="btn-secondary" style="width:100%; margin-top:6px; font-size:11px;">
-            ↺ Reset to GAMUS DC_03_26
+          <button id="btn-close-panel" class="icon-button" type="button" aria-label="Close controls" title="Close controls" data-profile-freeze>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg>
           </button>
         </div>
-
-        <section aria-label="Rendering settings">
-          <div class="section-title">Terrain Reconstruction</div>
-          <label class="form-field" for="representation-select">Geometry source
-            <select id="representation-select" data-profile-freeze>
-              <option value="terrain" selected>Ground + building meshes (no canopy)</option>
-              <option value="canopy">Ground + buildings + tree canopy</option>
-              <option value="structured">Heightfield reconstruction (diagnostic)</option>
-              <option value="surface">Original height surface (diagnostic)</option>
-            </select>
-          </label>
-          <p id="representation-status" class="diagnostic-note"></p>
-          <p id="reconstruction-summary" class="reconstruction-summary" role="status"></p>
-          <p id="segmentation-status" class="diagnostic-note" role="status"></p>
-          <div class="section-title">Tree Identification</div>
-          <p id="tree-summary" class="reconstruction-summary" role="status">Tree evidence is unavailable until the scene loads.</p>
-          <p id="tree-evidence" class="diagnostic-note"></p>
-          <div class="section-title">Render Quality</div>
-          <label class="form-field" for="quality-select">Tile and resolution budget
-            <select id="quality-select" data-profile-freeze>
-              <option value="low">Low (16 visible tiles)</option>
-              <option value="balanced" selected>Balanced (32 visible tiles)</option>
-              <option value="high">High (64 visible tiles)</option>
-            </select>
-          </label>
-          <p id="resolution-detail" class="diagnostic-note">Initializing canvas</p>
-          <div class="render-options">
-            <label><input id="footprints-toggle" type="checkbox" data-profile-freeze> Show detected object boundaries</label>
-            <label><input id="shadows-toggle" type="checkbox" data-profile-freeze> Optional shadows (costly)</label>
-            <label><input id="continuous-render" type="checkbox" data-profile-freeze> Continuous rendering</label>
-          </div>
-          <label class="form-field" for="relief-slider">Relief exaggeration
-            <input id="relief-slider" type="range" min="0.1" max="3" step="0.1" value="1" data-profile-freeze>
-          </label>
-          <span id="relief-val" class="diagnostic-note">1.0× (visual only)</span>
-          <label class="form-field" for="building-height-slider">Building height above foundation
-            <input id="building-height-slider" type="range" min="0.5" max="3" step="0.1" value="2" data-profile-freeze>
-          </label>
-          <span id="building-height-val" class="diagnostic-note">2.0× (buildings only; predicted metres unchanged)</span>
-          <label><input id="building-crisp-toggle" type="checkbox" checked data-profile-freeze> Planar architectural roofs (visual approximation)</label>
-          <p id="height-scale-status" class="diagnostic-note" role="status"></p>
-        </section>
-
-        <!-- ③ SCENE PROVENANCE -->
-        <details class="panel-details">
-          <summary>Source, model and limitations</summary>
-          <div id="scene-stats-panel" class="stats-panel">
-            <div style="color:#64748B; padding:8px 0; text-align:center; font-size:11px;">Loading...</div>
-          </div>
-          <p id="scene-warnings" class="diagnostic-note warning-text" role="status"></p>
-        </details>
-
-        <!-- ④ SURFACE SHADER -->
-        <div>
-          <div class="section-title">Surface Shader</div>
-          <div class="layer-controls">
-            <button class="layer-btn active" data-mode="optical" data-profile-freeze>Optical</button>
-            <button class="layer-btn" data-mode="shaded" data-profile-freeze>Geometry</button>
-            <button id="layer-prediction" class="layer-btn" data-mode="prediction" disabled data-profile-freeze>Source prediction map (2D)</button>
-            <button id="layer-height" class="layer-btn" data-mode="heatmap" data-profile-freeze>Display height</button>
-            <button class="layer-btn" data-mode="slope" data-profile-freeze>Slope</button>
-            <button class="layer-btn" data-mode="wireframe" data-profile-freeze>Wireframe</button>
-            <button id="layer-canopy" class="layer-btn" data-mode="canopy" disabled data-profile-freeze>Tree canopy</button>
-          </div>
-          <p id="surface-data-legend" class="diagnostic-note" role="status" hidden></p>
-          <p id="tree-legend" class="diagnostic-note" hidden>
-            <span class="tree-explicit">Green: tree-class evidence.</span>
-            <span class="tree-possible">Amber: possible raised-vegetation canopy.</span>
-            Crosses mark estimated treetops, not verified individual trees.
-          </p>
+        <div class="panel-tabs" role="tablist" aria-label="Control sections">
+          <button id="panel-tab-scene" type="button" role="tab" data-panel-tab="scene" aria-controls="panel-scene" aria-selected="false" tabindex="-1">Scene</button>
+          <button id="panel-tab-view" type="button" role="tab" data-panel-tab="view" aria-controls="panel-view" aria-selected="true">View</button>
+          <button id="panel-tab-analysis" type="button" role="tab" data-panel-tab="analysis" aria-controls="panel-analysis" aria-selected="false" tabindex="-1">Analysis</button>
         </div>
+        <div class="panel-scroll">
+          <section id="panel-scene" role="tabpanel" aria-labelledby="panel-tab-scene" hidden>
+            <details class="panel-details import-details" id="import-panel" open>
+              <summary>New source</summary>
+              <form id="upload-form">
+                <div id="upload-dropzone" class="upload-dropzone" role="button" tabindex="0" aria-label="Choose optical satellite image">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8" cy="8" r="1.5"/><path d="m3 17 5-5 4 4 4-6 5 7"/></svg>
+                  <span class="upload-hero-title">Choose an image</span>
+                  <span class="upload-sub">or drop it here. PNG, JPG or GeoTIFF.</span>
+                </div>
+                <input type="file" id="file-input" hidden aria-label="Optical image" accept=".png,.jpg,.jpeg,.tif,.tiff">
+                <p id="upload-filename" class="diagnostic-note">No file selected</p>
+                <label class="form-field" for="height-gsd">Ground resolution <span class="field-unit">m / pixel, optional</span>
+                  <input id="height-gsd" type="number" step="any" min="0" placeholder="Leave blank if unknown">
+                </label>
+                <p class="diagnostic-note">Use this image's resolution, not the sensor's advertised resolution.</p>
+                <details id="height-input-details" class="panel-details">
+                  <summary>Use an existing height raster</summary>
+                  <label class="form-field" for="height-file-input">Aligned height file
+                    <input type="file" id="height-file-input" accept=".png,.tif,.tiff" aria-label="Aligned height raster">
+                  </label>
+                  <div id="height-options" hidden>
+                    <label class="form-field" for="height-encoding">Height encoding
+                      <select id="height-encoding">
+                        <option value="">Choose the known encoding</option>
+                        <option value="png16-normalized">Normalized uint16 PNG (known range)</option>
+                        <option value="png16-metres">PNG16 metres</option>
+                        <option value="png16-centimetres">PNG16 centimetres</option>
+                        <option value="png16-relative">PNG16 relative samples</option>
+                        <option value="float32">Float32 TIFF</option>
+                      </select>
+                    </label>
+                    <label id="height-units-field" class="form-field" for="height-units" hidden>Native units
+                      <select id="height-units">
+                        <option value="">Choose native units</option>
+                        <option value="m">Metres (m)</option>
+                        <option value="relative">Relative (unitless)</option>
+                      </select>
+                    </label>
+                    <div id="height-range-options" class="height-range" hidden>
+                      <label class="form-field" for="height-min">Minimum
+                        <input id="height-min" type="number" step="any" placeholder="Known minimum">
+                      </label>
+                      <label class="form-field" for="height-max">Maximum
+                        <input id="height-max" type="number" step="any" placeholder="Known maximum">
+                      </label>
+                    </div>
+                    <label class="form-field" for="height-product">Height product
+                      <select id="height-product">
+                        <option value="rDSM">Local / relative surface (rDSM)</option>
+                        <option value="DSM">Absolute surface (DSM)</option>
+                        <option value="AGL">Height above ground (AGL)</option>
+                      </select>
+                    </label>
+                    <p class="diagnostic-note">Inputs must already align. Declare units, range and datum; they are never guessed. For normalized relative PNGs, use range 0 to 1 and relative units.</p>
+                    <button id="btn-clear-height" type="button" class="btn-secondary">Remove height file</button>
+                  </div>
+                </details>
+                <button id="btn-upload" type="submit" class="btn-primary full-width">Load source</button>
+                <p id="upload-status-msg" class="diagnostic-note" role="status" aria-live="polite">Optical-only images use the configured height model.</p>
+                <p class="diagnostic-note">A plain image estimates height above local ground, not absolute terrain elevation.</p>
+              </form>
+            </details>
+            <div class="control-group">
+              <button id="btn-reset-default-scene" class="btn-secondary full-width" type="button">Open GAMUS reference scene</button>
+            </div>
+            <details class="panel-details">
+              <summary>Source and model details</summary>
+              <div id="scene-stats-panel" class="stats-panel"></div>
+              <p id="scene-warnings" class="diagnostic-note warning-text" role="status"></p>
+              <p id="segmentation-status" class="diagnostic-note" role="status"></p>
+            </details>
+          </section>
 
-        <!-- 3B. 3D NAVIGATION MODE -->
-        <div>
-          <div class="section-title">Navigation Mode</div>
-          <div class="layer-controls">
-            <button id="btn-mode-orbit" class="layer-btn active" title="Aerial overview" data-profile-freeze>🛰️ Orbit</button>
-            <button id="btn-mode-street" class="layer-btn" title="WASD navigation above the sampled surface" data-profile-freeze>Surface walk</button>
-          </div>
+          <section id="panel-view" role="tabpanel" aria-labelledby="panel-tab-view">
+            <div class="control-group">
+              <label class="form-field" for="representation-select">Representation
+                <select id="representation-select" data-profile-freeze>
+                  <option value="terrain" selected>Ground + buildings</option>
+                  <option value="canopy">Ground + buildings + canopy</option>
+                  <option value="structured">Reconstructed heightfield</option>
+                  <option value="surface">Original height surface</option>
+                </select>
+              </label>
+              <p id="representation-status" class="diagnostic-note"></p>
+              <p id="scene-scale-summary" class="scale-note"></p>
+            </div>
+
+            <div class="control-group">
+              <h3 class="section-title">Layer</h3>
+              <div class="layer-controls" aria-label="Display layer">
+                <button class="layer-btn active" data-mode="optical" data-profile-freeze>Image</button>
+                <button class="layer-btn" data-mode="shaded" data-profile-freeze>Geometry</button>
+                <button id="layer-prediction" class="layer-btn" data-mode="prediction" disabled data-profile-freeze>Source map (2D)</button>
+                <button id="layer-height" class="layer-btn" data-mode="heatmap" data-profile-freeze>Display height</button>
+                <button class="layer-btn" data-mode="slope" data-profile-freeze>Slope</button>
+                <button class="layer-btn" data-mode="wireframe" data-profile-freeze>Wireframe</button>
+                <button id="layer-canopy" class="layer-btn" data-mode="canopy" disabled data-profile-freeze>Canopy evidence</button>
+              </div>
+              <p id="surface-data-legend" class="diagnostic-note" role="status" hidden></p>
+              <p id="tree-legend" class="diagnostic-note" hidden>
+                <span class="tree-explicit">Green: tree-class evidence.</span>
+                <span class="tree-possible">Amber: possible raised vegetation.</span>
+                Crown centres are estimates, not verified individual trees.
+              </p>
+            </div>
+
+            <div class="control-group">
+              <h3 class="section-title">Navigate</h3>
+              <div class="navigation-controls">
+                <button id="btn-mode-orbit" class="layer-btn active" title="Orbit around the scene" aria-pressed="true" data-profile-freeze>Orbit</button>
+                <button id="btn-mode-street" class="layer-btn" title="Walk above the sampled surface" aria-pressed="false" data-profile-freeze>Walk</button>
+                <button id="btn-drone-flight" class="layer-btn" title="Keyboard flight" aria-pressed="false" data-profile-freeze>Fly</button>
+              </div>
+            </div>
+
+            <div class="control-group display-scale-controls">
+              <div class="control-row scale-heading">
+                <h3 class="section-title">Display scale</h3>
+                <span class="field-unit">Visual only</span>
+              </div>
+              <div class="control-row">
+                <label for="relief-slider">Overall relief</label>
+                <output id="relief-val" for="relief-slider">1.0x</output>
+              </div>
+              <input id="relief-slider" type="range" min="0.1" max="3" step="0.1" value="1" data-profile-freeze>
+              <div class="control-row">
+                <label for="building-height-slider">Buildings above foundation</label>
+                <output id="building-height-val" for="building-height-slider">2.0x</output>
+              </div>
+              <input id="building-height-slider" type="range" min="0.5" max="3" step="0.1" value="2" data-profile-freeze>
+              <label class="check-field"><input id="building-crisp-toggle" type="checkbox" checked data-profile-freeze> Architectural roof planes</label>
+              <p class="diagnostic-note">Original source heights are unchanged.</p>
+            </div>
+
+            <details class="panel-details">
+              <summary>Rendering options</summary>
+              <label class="form-field" for="quality-select">Quality
+                <select id="quality-select" data-profile-freeze>
+                  <option value="low">Low (16 tiles)</option>
+                  <option value="balanced" selected>Balanced (32 tiles)</option>
+                  <option value="high">High (64 tiles)</option>
+                </select>
+              </label>
+              <p id="resolution-detail" class="diagnostic-note">Initializing canvas</p>
+              <div class="render-options">
+                <label><input id="footprints-toggle" type="checkbox" data-profile-freeze> Detected boundaries</label>
+                <label><input id="shadows-toggle" type="checkbox" data-profile-freeze> Shadows (higher GPU cost)</label>
+                <label><input id="continuous-render" type="checkbox" data-profile-freeze> Continuous rendering</label>
+              </div>
+              <p id="height-scale-status" class="diagnostic-note"></p>
+            </details>
+          </section>
+
+          <section id="panel-analysis" role="tabpanel" aria-labelledby="panel-tab-analysis" hidden>
+            <div class="control-group">
+              <h3 class="section-title">Source measurements</h3>
+              <p class="panel-copy">Select a point in the scene for original height and ground measurements.</p>
+              <button id="btn-sample-transect" class="btn-secondary full-width">Cross-section profile</button>
+              <button id="btn-open-benchmarks" class="btn-secondary full-width">Recorded dataset validation</button>
+              <p class="diagnostic-note">Dataset scores are not an accuracy measurement for this scene.</p>
+            </div>
+            <details class="panel-details">
+              <summary>Reconstruction evidence</summary>
+              <p id="reconstruction-summary" class="reconstruction-summary" role="status"></p>
+              <h3 class="section-title">Canopy estimates</h3>
+              <p id="tree-summary" class="reconstruction-summary" role="status">No tree evidence loaded.</p>
+              <p id="tree-evidence" class="diagnostic-note"></p>
+            </details>
+            <details class="panel-details" aria-label="Rendering diagnostics">
+              <summary>Performance and diagnostics</summary>
+              <div id="render-stats-panel" class="stats-panel">
+                <div class="stat-row"><span class="stat-label">Frame interval</span><span id="frame-time" class="stat-value">Unavailable</span></div>
+                <div class="stat-row"><span class="stat-label">CPU submit</span><span id="cpu-time" class="stat-value">Unavailable</span></div>
+                <div class="stat-row"><span class="stat-label">GPU time</span><span id="gpu-time" class="stat-value">Unavailable</span></div>
+                <div id="draw-count">No draws yet</div>
+                <div id="tile-status">No terrain tiles yet</div>
+                <div id="building-status">No replacement building meshes yet</div>
+                <div id="stream-status">No tile requests yet</div>
+                <div id="memory-status">No tile allocations yet</div>
+                <div id="allocation-status">No renderer allocations yet</div>
+              </div>
+              <p id="object-budget-notice" class="diagnostic-note warning-text" role="status" hidden></p>
+              <p id="gpu-timing-note" class="diagnostic-note"></p>
+              <p class="diagnostic-note">Allocation estimates are not total VRAM or GPU utilization. CPU submit time is not GPU execution time.</p>
+              <div class="diagnostic-actions">
+                <button id="btn-profile" class="btn-secondary" data-profile-freeze>Orbit profile</button>
+                <button id="btn-export-telemetry" class="btn-secondary">Export JSON</button>
+              </div>
+              <p id="profile-result" class="diagnostic-note" role="status"></p>
+              <p class="diagnostic-note">Diagnostics: <span id="telemetry-status">Waiting</span></p>
+              <p id="telemetry-detail" class="diagnostic-note"></p>
+            </details>
+          </section>
         </div>
-
-        <!-- 4. AUTONOMOUS DRONE FLIGHT -->
-        <div>
-          <div class="section-title">Flight Navigation</div>
-          <button id="btn-drone-flight" class="btn-primary full-width" data-profile-freeze>
-            Keyboard flight
-          </button>
+        <div class="panel-footer" aria-label="Renderer status">
+          <span id="hud-backend">Initializing</span>
+          <span><span class="footer-label">FPS</span> <span id="hud-fps">Unavailable</span></span>
         </div>
-
-        <!-- ⑥ ANALYSIS TOOLS -->
-        <div>
-          <div class="section-title">Analysis Tools</div>
-          <button id="btn-sample-transect" class="btn-secondary" style="width:100%;">
-            📈 2D Cross-Section Transect
-          </button>
-        </div>
-
-        <details class="panel-details" aria-label="Rendering diagnostics">
-          <summary>Performance and diagnostics</summary>
-          <div id="render-stats-panel" class="stats-panel">
-            <div class="stat-row"><span class="stat-label">Frame interval</span><span id="frame-time" class="stat-value">—</span></div>
-            <div class="stat-row"><span class="stat-label">CPU submit</span><span id="cpu-time" class="stat-value">—</span></div>
-            <div class="stat-row"><span class="stat-label">GPU time</span><span id="gpu-time" class="stat-value">Unavailable</span></div>
-            <div id="draw-count">No draws yet</div>
-            <div id="tile-status">No terrain tiles yet</div>
-            <div id="building-status">No replacement building meshes yet</div>
-            <div id="stream-status">No tile requests yet</div>
-            <div id="memory-status">No tile allocations yet</div>
-            <div id="allocation-status">No renderer allocations yet</div>
-          </div>
-          <p id="object-budget-notice" class="diagnostic-note warning-text" role="status" hidden></p>
-          <p id="gpu-timing-note" class="diagnostic-note"></p>
-          <p class="diagnostic-note">Memory is a tracked allocation estimate, not total VRAM or GPU utilization. CPU submit time is not GPU execution time.</p>
-          <div class="diagnostic-actions">
-            <button id="btn-profile" class="btn-secondary" data-profile-freeze>Short orbit profile</button>
-            <button id="btn-export-telemetry" class="btn-secondary">Export JSON</button>
-          </div>
-          <p id="profile-result" class="diagnostic-note" role="status"></p>
-          <p class="diagnostic-note">Diagnostics transport: <span id="telemetry-status">Waiting</span></p>
-          <p id="telemetry-detail" class="diagnostic-note"></p>
-        </details>
-
       </aside>
 
       <!-- CENTER 3D VIEWPORT -->
@@ -272,9 +286,9 @@
         </div>
 
         <div class="viewport-overlay-controls">
-          <button id="btn-reset-cam" class="hud-btn">🎯 Reset View</button>
-          <button id="btn-focus-building" class="hud-btn" disabled data-profile-freeze>Focus a mesh building</button>
-          <button id="btn-focus-tree" class="hud-btn" disabled data-profile-freeze>Focus a crown candidate</button>
+          <button id="btn-reset-cam" class="hud-btn">Reset view</button>
+          <button id="btn-focus-building" class="hud-btn" disabled data-profile-freeze>Focus building</button>
+          <button id="btn-focus-tree" class="hud-btn" disabled data-profile-freeze>Focus estimated crown</button>
         </div>
 
         <!-- FLIGHT CONTROL HINT BAR -->
@@ -342,13 +356,13 @@
     </div><!-- .viewport-body -->
 
     <!-- BENCHMARKS MODAL -->
-    <div id="benchmarkModal" class="modal-backdrop">
+    <div id="benchmarkModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="benchmark-title" aria-hidden="true">
       <div class="modal-content">
         <div class="modal-header">
           <div class="modal-title">
-            <span>Recorded Dataset Validation</span>
+            <span id="benchmark-title">Recorded dataset validation</span>
           </div>
-          <button id="btn-close-modal" class="drawer-close">&times;</button>
+          <button id="btn-close-modal" class="drawer-close" aria-label="Close validation results">&times;</button>
         </div>
         <div class="modal-body">
           <p id="benchmark-note" style="opacity:.75;font-size:.85rem;margin:0 0 .75rem 0;"></p>

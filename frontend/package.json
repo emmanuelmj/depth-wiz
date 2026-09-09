@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "test": "node --test tests/*.test.js",
     "test:browser": "node tests/browser.js",
+    "test:panel": "node tests/workspace-panel-browser.js",
     "test:live": "node tests/live.js"
   },
   "dependencies": {

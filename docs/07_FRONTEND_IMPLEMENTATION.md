@@ -44,7 +44,32 @@ heights and approximate footprints remain explicitly labelled.
 | `src/3d/streaming/buildingBatches.js` | Material-bounded indexed batches within the combined tile allocation budget |
 | `src/3d/streaming/picking.js` | DDA traversal of displaced triangles |
 | `src/main.js` | WebGPU initialization, controls, render scheduling and UI lifecycle |
+| `src/hud/workspacePanel.js` | Scene/View/Analysis tabs, responsive drawer, focus handling and disposal |
 | `src/api.js` | Same-origin backend requests and explicit failures |
+
+## Control panel
+
+The flat control panel opens on View, with representation, layers, navigation
+and explicitly visual-only scale controls. Scene contains import and source
+metadata. Analysis contains measurements, recorded dataset validation and
+expandable reconstruction/performance evidence. Unknown GSD and local-plane
+geometry remain visibly labelled; detailed caveats are retained, not deleted.
+
+The header's Import action opens Scene without discarding entered fields.
+Successful imports return to View. Point measurements only appear in the
+header after a point is selected; renderer/FPS information lives in the panel
+footer. The viewport's renderer status no longer overlaps its camera controls.
+
+Below 900px the panel defaults closed and overlays, rather than narrows, the
+viewer. Escape, the close button and backdrop dismiss it. Focus is contained
+in the open drawer and restored on dismissal; closed details and hidden tabs
+are excluded. Desktop collapse preference survives responsive transitions.
+The renderer's existing ResizeObserver handles desktop panel resizing without
+changing source data.
+
+`npm run test:panel` exercises the real markup, styles and panel controller
+through the existing Playwright installation, without model inference or
+catalogue writes. Use `ENGINE_URL` when the Vite server is not on port 5180.
 
 ## Coordinates and raster precision
 
