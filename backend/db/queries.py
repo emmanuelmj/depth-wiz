@@ -17,9 +17,7 @@ def get_all_scenes() -> List[Dict[str, Any]]:
 
 def get_scene_by_id(scene_id: str) -> Optional[Dict[str, Any]]:
     conn = get_db_connection()
-    # 1. Exact match
     row = conn.execute("SELECT * FROM scenes WHERE id = ?", (scene_id,)).fetchone()
-    # 2. Tolerant prefix match (e.g. if user enters 'afe5420d' instead of 'upload-afe5420d')
     if not row:
         row = conn.execute(
             "SELECT * FROM scenes WHERE id = ? OR id = ?",
@@ -69,6 +67,15 @@ def insert_scene(scene_data: Dict[str, Any]):
         scene_data.get("min_elevation_m", 0.0),
         scene_data.get("max_elevation_m", 100.0)
     ))
+    conn.commit()
+    conn.close()
+
+def update_scene_elevation(scene_id: str, min_m: float, max_m: float):
+    conn = get_db_connection()
+    conn.execute(
+        "UPDATE scenes SET min_elevation_m = ?, max_elevation_m = ? WHERE id = ?",
+        (min_m, max_m, scene_id)
+    )
     conn.commit()
     conn.close()
 

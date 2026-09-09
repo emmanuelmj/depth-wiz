@@ -41,7 +41,10 @@ reports/
 *.onnx
 *.safetensors
 *.bin
+!backend/models/finetuned/pytorch_model.bin
 checkpoints/*.pth
+backend/cache/
+backend/static/test_output/
 data/optical/
 data/dsm/
 data/cache/

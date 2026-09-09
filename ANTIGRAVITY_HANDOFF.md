@@ -845,6 +845,17 @@ upstream file can reintroduce fake coordinates/metrics or break the joint-head
 contract. A merge that blindly discards upstream work is also unacceptable.
 Retain compatible utility additions and identify deferred features explicitly.
 
+The legacy `srtm.py` is not wired into the active `dem.py` fusion path. Before
+using it, repair and cover its southern-hemisphere origin handling, retain
+nodata rather than filling unsupported terrain with an arbitrary median/50 m,
+and replace broad failure/default behavior with explicit source availability.
+Likewise, `load_global_calibration()` defaults are not approval to calibrate
+the current model. Its coefficients need model/product/partition binding.
+
+GeoTIFF export now requires explicit bounds instead of silently assuming a
+location. The old integration script's missing GCP import and real network/model
+side effects were replaced by isolated upload/export regressions.
+
 ## 19. P2: deployment packaging
 
 A fresh checkout still needs a real data/model provisioning story.
@@ -897,11 +908,14 @@ PYTHONPATH=tests python -m unittest \
 
 PYTHONPATH=tests python -m unittest \
   test_reconstruction test_architectural_assets -q
+
+python -m unittest backend.test_integration -q
 ```
 
 These fixtures are intended to avoid live catalogue writes and real model
-execution. Do not substitute the upstream integration script that downloads
-data, executes inference and writes into static directories for isolated tests.
+execution. `backend.test_integration` now covers original AGL export, absent
+georeference, explicit model failure and caller-supplied GeoTIFF bounds.
+Do not restore the old global-GCP/network-download integration script.
 
 ### Frontend targeted cases
 

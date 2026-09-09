@@ -5,7 +5,7 @@ export const DEFAULT_SCENE = {
   id: "dc-03-26",
   name: "Urban Core (Tile DC_03_26)",
   landscape_type: "urban",
-  city_builder_mode: true,       // ← activates 2D city-builder HUD overlay
+  city_builder_mode: false,       // Real 3D continuous elevation terrain mesh
   is_georeferenced: true,
   thumbnail_url: "/demo_data/dc-03-26/optical.jpg",
   min_elevation_m: 45.0,
