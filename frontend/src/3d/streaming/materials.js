@@ -54,6 +54,7 @@ export class TerrainMaterials {
     this.dummyCoverage.minFilter = this.dummyCoverage.magFilter = NearestFilter;
     this.dummyCoverage.needsUpdate = true;
     this.variants = new Map();
+    this.muteCanopyGround = true;
     this.objectMaterial = new MeshStandardNodeMaterial({ roughness: 1 });
     this.objectMaterial.colorNode = vertexColor();
   }
@@ -83,6 +84,11 @@ export class TerrainMaterials {
     for (const material of this.variants.values()) material.userData.configure(manifest);
   }
 
+  setCanopyGroundMuted(value) {
+    this.muteCanopyGround = Boolean(value);
+    for (const material of this.variants.values()) material.userData.setCanopyGroundMuted(this.muteCanopyGround);
+  }
+
   build(mode) {
     const manifest = this.manifest;
     const dataLayer = ['heatmap', 'slope', 'prediction'].includes(mode);
@@ -98,9 +104,12 @@ export class TerrainMaterials {
     const colorSize = uniform(new Vector2(258, 258));
     const maskScale = uniform(new Vector2(1, 1));
     const maskOffset = uniform(new Vector2());
+    const canopySupportScale = uniform(new Vector2(1, 1)), canopySupportOffset = uniform(new Vector2());
+    const muteCanopyGround = uniform(this.muteCanopyGround ? 1 : 0);
     const height = texture(this.dummyHeight, texUV);
     const prediction = texture(this.dummyHeight, texUV);
     const coverage = texture(this.dummyCoverage, localUV.mul(maskScale).add(maskOffset));
+    const support = texture(this.dummyCoverage, localUV.mul(canopySupportScale).add(canopySupportOffset));
     const optical = texture(this.dummyColor,
       localUV.mul(colorSize.sub(3)).add(1.5).div(colorSize));
     const canopy = texture(this.dummyCoverage,
@@ -130,7 +139,8 @@ export class TerrainMaterials {
     } else if (mode === 'shaded') {
       material.colorNode = vec3(0.52, 0.62, 0.69);
     } else {
-      material.colorNode = optical.rgb;
+      material.colorNode = mix(optical.rgb, vec3(0.035, 0.045, 0.03),
+        smoothstep(0, 0.25, support.r).mul(muteCanopyGround));
     }
     material.userData.bind = (tile) => {
       height.value = tile.heightTexture;
@@ -138,6 +148,11 @@ export class TerrainMaterials {
       optical.value = tile.colorTexture;
       canopy.value = tile.canopyTexture ?? this.dummyCoverage;
       coverage.value = tile.coverage?.texture ?? this.dummyCoverage;
+      support.value = tile.canopySupport?.texture ?? this.dummyCoverage;
+      if (tile.canopySupport) {
+        canopySupportScale.value.copy(tile.canopySupport.uvScale);
+        canopySupportOffset.value.copy(tile.canopySupport.uvOffset);
+      }
       if (tile.coverage) {
         maskScale.value.copy(tile.coverage.uvScale);
         maskOffset.value.copy(tile.coverage.uvOffset);
@@ -153,12 +168,14 @@ export class TerrainMaterials {
       range.value.set(...(next.display_height_range ?? next.height_range));
       predictionRange.value.set(...(next.prediction?.height_range ?? next.height_range));
     };
+    material.userData.setCanopyGroundMuted = (muted) => { muteCanopyGround.value = muted ? 1 : 0; };
     material.userData.release = (tile) => {
       if (height.value === tile.heightTexture) height.value = this.dummyHeight;
       if (prediction.value === tile.predictionTexture) prediction.value = this.dummyHeight;
       if (optical.value === tile.colorTexture) optical.value = this.dummyColor;
       if (canopy.value === tile.canopyTexture) canopy.value = this.dummyCoverage;
       if (coverage.value === tile.coverage?.texture) coverage.value = this.dummyCoverage;
+      if (support.value === tile.canopySupport?.texture) support.value = this.dummyCoverage;
     };
     return material;
   }

@@ -93,6 +93,8 @@ export class CanopyMaterials {
         material.colorNode = vec3(0.17, 0.105, 0.05);
       } else if (mode === 'canopy') {
         material.colorNode = kind === 'cluster' ? vec3(0.15, 0.43, 0.22) : vec3(0.08, 0.7, 0.24);
+      } else if (mode === 'shaded') {
+        material.colorNode = vec3(0.29, 0.38, 0.28);
       } else {
         const topProjection = mode === 'optical'
           ? hasOptical.mul(smoothstep(0.35, 0.75, clamp(normalWorldGeometry.y, 0, 1))) : 0;
@@ -154,7 +156,8 @@ export class CanopyMeshes {
     this.boundsById = new Map();
     this.samples = payload.samples.length;
     this.stems = payload.trunks.length;
-    this.crowns = payload.crowns?.length ?? 0;
+    const unified = Boolean(tile?.canopySupport && manifest.source.reconstruction?.trees?.geometry_parameters?.upper_surface);
+    this.crowns = unified ? 0 : payload.crowns?.length ?? 0;
     this.branches = payload.trunks.reduce((n, trunk) => n + (trunk.branch_samples?.length ?? 0), 0);
     this.unresolvedPixels = payload.unresolved_source_pixels ?? 0;
     this.unresolvedPatches = trianglePatchCount(payload.cluster_triangles ?? []);
@@ -165,7 +168,9 @@ export class CanopyMeshes {
     this.triangles = 0;
     const crownIds = new Set((payload.crowns ?? []).map((crown) => crown.id));
     const point = new Vector3();
-    for (const { kind, geometry, parts } of connectedGeometry(payload, manifest)) {
+    for (const { kind, geometry, parts } of connectedGeometry(payload, manifest, {
+      includeClusters: !tile?.canopySupport, includeCrownEnvelopes: !unified,
+    })) {
       const mesh = new Mesh(geometry, null);
       mesh.name = kind === 'foliage' ? 'SourceBoundCrownEnvelopes'
         : kind === 'cluster' ? 'UnresolvedCanopyEnvelope' : `EstimatedTree:${kind}`;
@@ -195,6 +200,19 @@ export class CanopyMeshes {
       }
       this.meshes.push(mesh);
       this.group.add(mesh);
+    }
+    if (unified) {
+      const { world, source } = manifest;
+      for (const crown of payload.crowns) {
+        if (!this.boundsById.has(crown.id)) this.boundsById.set(crown.id, new Box3());
+        const box = this.boundsById.get(crown.id);
+        for (const i of new Set(crown.triangles.flat())) {
+          const [x, y, , height] = payload.samples[i];
+          box.expandByPoint(point.set((x / (source.width - 1) - 0.5) * world.width,
+            (height - world.height_offset) * world.height_scale,
+            (y / (source.height - 1) - 0.5) * world.depth));
+        }
+      }
     }
     this.bytes += this.boundsById.size * 192;
     this.setMode(mode);

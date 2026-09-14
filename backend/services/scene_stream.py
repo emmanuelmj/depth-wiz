@@ -66,18 +66,26 @@ def _canopy_available(source: SceneSource) -> bool:
             and source.trees is not None and source.trees.get("summary", {}).get("status") == "available")
 
 
-def height_grid(source: SceneSource, bounds: tuple, *, gutter: bool = True, ground: bool = False, agl: bool = False) -> np.ndarray:
+def height_grid(source: SceneSource, bounds: tuple, *, gutter: bool = True, ground: bool = False,
+                agl: bool = False, canopy: bool = False, canopy_lower: bool = False) -> np.ndarray:
     u0, v0, u1, v1 = bounds
     ticks = np.arange(-1, 66) if gutter else np.arange(65)
     xs = (u0 + ticks / SEGMENTS * (u1 - u0)) * (source.width - 1)
     ys = (v0 + ticks / SEGMENTS * (v1 - v0)) * (source.height - 1)
     if agl and source.agl is None:
         raise HTTPException(404, "An original AGL prediction is unavailable for this source")
-    values = source.agl if agl else _ground_surface(source) if ground else source.surface
+    if (canopy or canopy_lower) and source.canopy_surface is None:
+        raise HTTPException(404, "A canopy upper surface is unavailable for this source")
+    if canopy or canopy_lower:
+        from backend.services.canopy_view import display_heights
+        values = display_heights(source, lower=canopy_lower)
+    else:
+        values = source.agl if agl else _ground_surface(source) if ground else source.surface
     return bilinear(values, xs, ys).astype("<f4")
 
 
-def _height_error(source: SceneSource, bounds: tuple, grid: np.ndarray, *, ground: bool = False) -> tuple:
+def _height_error(source: SceneSource, bounds: tuple, grid: np.ndarray, *, ground: bool = False,
+                  canopy: bool = False) -> tuple:
     u0, v0, u1, v1 = bounds
     x0, x1 = u0 * (source.width - 1), u1 * (source.width - 1)
     y0, y1 = v0 * (source.height - 1), v1 * (source.height - 1)
@@ -89,7 +97,12 @@ def _height_error(source: SceneSource, bounds: tuple, grid: np.ndarray, *, groun
     error, low, high = 0.0, math.inf, -math.inf
     for offset in range(0, len(ys), 64):
         sy = ys[offset:offset + 64]
-        native = bilinear(_ground_surface(source) if ground else source.surface, xs, sy)
+        if canopy:
+            from backend.services.canopy_view import display_heights
+            values = display_heights(source)
+        else:
+            values = _ground_surface(source) if ground else source.surface
+        native = bilinear(values, xs, sy)
         coarse = bilinear(grid, gx, (sy - y0) / (y1 - y0) * SEGMENTS)
         error = max(error, float(np.max(np.abs(native - coarse))))
         low, high = min(low, float(native.min())), max(high, float(native.max()))
@@ -135,6 +148,9 @@ def manifest(source: SceneSource) -> dict:
                     canopy_values = source.canopy_surface[region][source.canopy_mask[region] == 1]
                     if canopy_values.size:
                         high = max(high, float(canopy_values.max()))
+                    canopy_grid = height_grid(source, bounds, gutter=False, canopy=True)
+                    _, _, canopy_error = _height_error(source, bounds, canopy_grid, canopy=True)
+                    error = max(error, canopy_error)
                 canopy_bounds = None
                 if view == "canopy":
                     from backend.services.canopy_view import canopy_tile_bounds
@@ -163,10 +179,15 @@ def manifest(source: SceneSource) -> dict:
                     item.update(canopy_url=prefix + "/canopy.png?view=" + view,
                                 crowns_url=prefix + "/crowns.json?view=" + view)
                 if view == "canopy":
-                    from backend.services.canopy_view import SAMPLING_SIDE
+                    from backend.services.canopy_view import SAMPLING_SIDE, support_layout
                     item.update(foliage_url=prefix + "/foliage.json?view=canopy", canopy_sampling_side=SAMPLING_SIDE,
                                 canopy_color_url=prefix + "/foliage.jpg?view=canopy",
-                                canopy_bounds_px=canopy_bounds["bounds_px"])
+                                canopy_bounds_px=canopy_bounds["bounds_px"],
+                                canopy_height_url=prefix + "/canopy-height.bin?view=canopy",
+                                canopy_base_url=prefix + "/canopy-base.bin?view=canopy",
+                                canopy_shell_url=prefix + "/canopy-shell.json?view=canopy",
+                                canopy_support_url=prefix + "/canopy-support.bin?view=canopy",
+                                canopy_support=support_layout(source, bounds))
                 tiles.append(item)
                 by_id[tile_id] = item
     for tile in reversed(tiles):
@@ -276,7 +297,7 @@ def _polygon_area(points: np.ndarray) -> float:
     return float(np.sum(points[:, 0] * other[:, 1] - other[:, 0] * points[:, 1]) / 2)
 
 
-def _contour_rings(mask: np.ndarray) -> list[np.ndarray]:
+def _contour_rings(mask: np.ndarray, *, max_edges=MAX_CONTOUR_EDGES) -> list[np.ndarray]:
     """Trace bounded pixel-edge rings, preserving irregular outlines and holes."""
     padded = np.pad(mask, 1)
     edges = {}
@@ -286,7 +307,7 @@ def _contour_rings(mask: np.ndarray) -> list[np.ndarray]:
         (padded[2:, 1:-1], (1, 1), (0, 1)),
         (padded[1:-1, :-2], (0, 1), (0, 0)),
     )
-    if sum(np.count_nonzero(mask & ~neighbor) for neighbor, _, _ in sides) > MAX_CONTOUR_EDGES:
+    if sum(np.count_nonzero(mask & ~neighbor) for neighbor, _, _ in sides) > max_edges:
         raise OverflowError("Contour exceeds the extraction work budget")
     for neighbor, a, b in sides:
         for y, x in zip(*np.nonzero(mask & ~neighbor)):
@@ -540,7 +561,8 @@ def tile_bytes(source: SceneSource, revision: str, z: int, x: int, y: int, kind:
 
 def _tile_file(source: SceneSource, revision: str, z: int, x: int, y: int, kind: str) -> Path:
     validate_tile(source, revision, z, x, y)
-    if kind not in ("height.bin", "ground.bin", "agl.bin", "color.jpg", "foliage.jpg", "objects.json", "meshes.json", "canopy.png", "crowns.json", "foliage.json"):
+    if kind not in ("height.bin", "ground.bin", "agl.bin", "canopy-height.bin", "canopy-base.bin", "canopy-shell.json", "canopy-support.bin",
+                    "color.jpg", "foliage.jpg", "objects.json", "meshes.json", "canopy.png", "crowns.json", "foliage.json"):
         raise HTTPException(404, "Unknown tile asset")
     view = source.source.get("representation", "surface")
     if view not in ("surface", "structured", "terrain", "canopy"):
@@ -553,7 +575,7 @@ def _tile_file(source: SceneSource, revision: str, z: int, x: int, y: int, kind:
         raise HTTPException(404, "Original AGL tiles require an aligned source prediction")
     if kind in ("canopy.png", "crowns.json") and not _canopy_available(source):
         raise HTTPException(404, "Tree-specific evidence is unavailable for this source")
-    if kind in ("foliage.json", "foliage.jpg") and view != "canopy":
+    if kind in ("foliage.json", "foliage.jpg", "canopy-height.bin", "canopy-base.bin", "canopy-shell.json", "canopy-support.bin") and view != "canopy":
         raise HTTPException(404, "Separate foliage geometry exists only in canopy view")
     directory = CACHE_ROOT / source.row["id"] / f"{view}-{revision}"
     directory.mkdir(parents=True, exist_ok=True)
@@ -562,10 +584,12 @@ def _tile_file(source: SceneSource, revision: str, z: int, x: int, y: int, kind:
     path = directory / f"{z}-{x}-{y}-{kind}"
     if path.is_symlink():
         raise HTTPException(422, "Invalid tile cache file")
-    size_limit = (HEIGHT_SAMPLES ** 2 * 4 if kind in ("height.bin", "ground.bin", "agl.bin")
+    height_kinds = ("height.bin", "ground.bin", "agl.bin", "canopy-height.bin", "canopy-base.bin")
+    size_limit = (HEIGHT_SAMPLES ** 2 * 4 if kind in height_kinds
+                  else 4_220_000 if kind == "canopy-support.bin"
                   else MAX_COLOR_BYTES if kind in ("color.jpg", "foliage.jpg", "canopy.png") else MAX_JSON_BYTES)
     if path.is_file() and (path.stat().st_size > size_limit
-                           or (kind in ("height.bin", "ground.bin", "agl.bin") and path.stat().st_size != size_limit)):
+                           or (kind in height_kinds and path.stat().st_size != size_limit)):
         raise HTTPException(422, "Invalid cached tile asset size")
     new_bytes = 0
     if not path.is_file():
@@ -574,8 +598,12 @@ def _tile_file(source: SceneSource, revision: str, z: int, x: int, y: int, kind:
         if partial.is_symlink():
             raise HTTPException(422, "Invalid tile cache file")
         try:
-            if kind in ("height.bin", "ground.bin", "agl.bin"):
-                partial.write_bytes(height_grid(source, bounds, ground=kind == "ground.bin", agl=kind == "agl.bin").tobytes())
+            if kind in height_kinds:
+                partial.write_bytes(height_grid(source, bounds, ground=kind == "ground.bin", agl=kind == "agl.bin",
+                                                 canopy=kind == "canopy-height.bin", canopy_lower=kind == "canopy-base.bin").tobytes())
+            elif kind == "canopy-support.bin":
+                from backend.services.canopy_view import support_mask
+                partial.write_bytes(support_mask(source, bounds).tobytes())
             elif kind == "color.jpg":
                 color_image(source, bounds).save(partial, format="JPEG", quality=88, subsampling=0)
             elif kind == "foliage.jpg":
@@ -587,7 +615,10 @@ def _tile_file(source: SceneSource, revision: str, z: int, x: int, y: int, kind:
             elif kind == "canopy.png":
                 color_image(source, bounds, canopy=True).save(partial, format="PNG")
             else:
-                if kind == "foliage.json":
+                if kind == "canopy-shell.json":
+                    from backend.services.canopy_view import shell_for_tile
+                    packet = shell_for_tile(source, z, x, y)
+                elif kind == "foliage.json":
                     from backend.services.canopy_view import foliage_for_tile
                     packet = foliage_for_tile(source, z, x, y)
                 else:

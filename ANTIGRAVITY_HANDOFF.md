@@ -1,5 +1,14 @@
 # DepthWizard: Antigravity implementation handoff
 
+> Update, 12 September 2026: the frozen CHMv2-in3 height evaluation is complete,
+> not still pending. It measured 2.308 m MAE / 5.190 m RMSE overall, with
+> 9.114 m building RMSE and 6.035 m tree RMSE. Canopy coverage, local AGL
+> foundations, shape-preserving roof cleanup and frontend workflows have also
+> been repaired. Read [current completion status](COMPLETION_STATUS.md) and
+> [the measured report](training/evaluation/chmv2-in3-gamus30.json) before using
+> the historical backlog below. No model-quality promotion or absolute DSM
+> accuracy has been established.
+
 Snapshot: 2026-09-09. This document describes the active application, evidence
 available during the handoff, unfinished work, and the constraints under which
 that work must be completed. Read it before modifying inference or rendering.

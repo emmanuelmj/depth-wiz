@@ -9,6 +9,7 @@ const checkpoint = process.env.EXPECTED_MODEL_SHA256 || '24db1faca8c3cecfb9d3eec
 const image = resolve(process.env.TEST_IMAGE || '../backend/static/demo_data/dc-03-26/optical.png');
 const output = process.env.REPORT_DIR || 'reports/transformer';
 const resumeScene = process.env.RESUME_SCENE_ID;
+const expectedGsd = process.env.EXPECTED_GSD_M ? Number(process.env.EXPECTED_GSD_M) : null;
 await mkdir(output, { recursive: true });
 const browser = await launchSoftwareBrowser();
 try {
@@ -41,7 +42,7 @@ try {
   assert.equal(uploaded.model.model, 'chmv2');
   assert.equal(uploaded.units, 'm');
   assert.equal(uploaded.calibrated, false);
-  assert.equal(uploaded.gsd_m, null);
+  assert.equal(uploaded.gsd_m, expectedGsd);
   assert.ok(uploaded.native_stats.max > uploaded.native_stats.min);
   assert.ok(!uploaded.engine_used.includes('heuristic'));
   await page.waitForFunction((sceneId) => window.__depthwizard.error ||

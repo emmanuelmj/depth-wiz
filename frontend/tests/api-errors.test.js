@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Scene } from 'three/webgpu';
-import { fetchSceneAssetResponse, fetchSceneDetails, responseError, uploadTile } from '../src/api.js';
+import { fetchSceneAssetResponse, fetchSceneDetails, fetchSourceRaster, responseError, uploadTile } from '../src/api.js';
 import { StreamingTerrain } from '../src/3d/streaming/StreamingTerrain.js';
 
 const failure = () => new Response(JSON.stringify({ detail: 'DEPTHWIZARD_CKPT points to a missing checkpoint' }), { status: 503 });
@@ -9,6 +9,11 @@ const failure = () => new Response(JSON.stringify({ detail: 'DEPTHWIZARD_CKPT po
 test('scene API failures retain the actionable backend reason', async (t) => {
   t.mock.method(globalThis, 'fetch', async () => failure());
   await assert.rejects(fetchSceneDetails('fixture'), /HTTP 503: DEPTHWIZARD_CKPT/);
+});
+
+test('source export retains server failures instead of downloading error JSON', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ detail: 'Source raster missing' }), { status: 404 }));
+  await assert.rejects(fetchSourceRaster('fixture'), /HTTP 404: Source raster missing/);
 });
 
 test('stream manifest failures show the same backend reason instead of only an asset URL', async (t) => {

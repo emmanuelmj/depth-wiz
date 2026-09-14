@@ -130,6 +130,17 @@ export function validateConnected(payload, manifest, node, owned, validHeight) {
     throw new Error('Invalid connected canopy bounds');
   }
   const points = new Set();
+  if (payload.display_tops !== undefined && (!Array.isArray(payload.display_tops) ||
+      payload.display_tops.length !== samples.length || payload.display_tops.some((height, i) =>
+        !Number.isFinite(height) || height <= samples[i]?.[2] || height > bounds.max_height + 1e-4))) {
+    throw new Error('Invalid estimated canopy display heights');
+  }
+  if (payload.display_bases !== undefined && (!Array.isArray(payload.display_bases) ||
+      payload.display_bases.length !== samples.length || payload.display_bases.some((height, i) =>
+        !Number.isFinite(height) || height < samples[i]?.[2] ||
+        height > (payload.display_tops?.[i] ?? samples[i]?.[3])))) {
+    throw new Error('Invalid estimated canopy underside heights');
+  }
   for (const item of samples) {
     if (!Array.isArray(item) || item.length !== 7 || !item.every(Number.isFinite) ||
         !Number.isInteger(item[0]) || !Number.isInteger(item[1]) ||
@@ -192,6 +203,15 @@ export function validateConnected(payload, manifest, node, owned, validHeight) {
         new Set(trunk.branch_samples).size !== trunk.branch_samples.length ||
         trunk.branch_samples.some((i) => !supported.indices.has(i) || i === supported.crown.center)) {
       throw new Error('Estimated anatomy is not attached to a supported crown');
+    }
+    if (trunk.display_top_height !== undefined && (!Number.isFinite(trunk.display_top_height) ||
+        trunk.display_top_height <= trunk.ground_height || trunk.display_top_height > bounds.max_height + 1e-4)) {
+      throw new Error('Invalid estimated stem display height');
+    }
+    if (trunk.display_base_height !== undefined && (!Number.isFinite(trunk.display_base_height) ||
+        trunk.display_base_height < trunk.ground_height ||
+        trunk.display_base_height > (trunk.display_top_height ?? trunk.top_height))) {
+      throw new Error('Invalid estimated stem attachment height');
     }
     ids.add(trunk.id);
   }
@@ -378,11 +398,14 @@ class GeometryPart {
   }
 }
 
-export function connectedGeometry(payload, manifest) {
+export function connectedGeometry(payload, manifest, { includeClusters = true, includeCrownEnvelopes = true } = {}) {
   const foliage = new GeometryPart('foliage', manifest), cluster = new GeometryPart('cluster', manifest);
   const trunks = new GeometryPart('trunk', manifest), branches = new GeometryPart('branch', manifest);
   const profiles = new Map();
   const stems = new Map(payload.trunks.map((trunk) => [trunk.id, trunk]));
+  const displaySamples = payload.display_tops
+    ? payload.samples.map((sample, i) => [sample[0], sample[1], sample[2], payload.display_tops[i], ...sample.slice(4)])
+    : payload.samples;
   if (payload.version === 1) {
     // Old revisioned packets only prove a conservative sample footprint. Keep
     // their closed envelopes explicitly legacy; do not infer new tree centres.
@@ -397,28 +420,31 @@ export function connectedGeometry(payload, manifest) {
     }
   } else {
     for (const crown of payload.crowns) {
-      const profile = foliage.envelope(payload.samples, crown.triangles, {
+      const profile = includeCrownEnvelopes ? foliage.envelope(payload.samples, crown.triangles, {
         id: crown.id, center: crown.center, estimatedKind: 'source-supported-crown-envelope',
         branchSamples: stems.get(crown.id).branch_samples,
-      });
+      }) : payload.display_bases ? null : fittedCrownProfile(displaySamples, crown.triangles, crown.center, stems.get(crown.id).branch_samples);
       profiles.set(crown.id, { ...profile, faces: crown.triangles });
     }
-    if (payload.cluster_triangles.length) {
+    if (includeClusters && payload.cluster_triangles.length) {
       cluster.envelope(payload.samples, payload.cluster_triangles, { estimatedKind: 'unresolved-canopy-cluster' });
     }
   }
   for (const trunk of payload.trunks) {
-    const [x, y] = trunk.source_pixel, agl = trunk.top_height - trunk.ground_height;
+    const [x, y] = trunk.source_pixel, agl = (trunk.display_top_height ?? trunk.top_height) - trunk.ground_height;
     const sample = [x, y, trunk.ground_height, trunk.top_height, 100, 75, 45];
-    trunks.segment([x, trunk.ground_height, y], [x, trunk.ground_height + agl * 0.8, y],
+    const attachment = trunk.display_base_height === undefined ? trunk.ground_height + agl * 0.8
+      : (trunk.display_base_height + (trunk.display_top_height ?? trunk.top_height)) / 2;
+    trunks.segment([x, trunk.ground_height, y], [x, attachment, y],
       trunk.radius_px, sample, sample, trunk.id, 'estimated-trunk');
     for (const i of trunk.branch_samples ?? []) {
       const target = payload.samples[i];
       const profile = profiles.get(trunk.id);
-      const base = profileHeight(profile.bottom, profile.faces, target[0], target[1]);
-      const height = (base + target[3]) * 0.5;
+      const base = payload.display_bases?.[i] ?? profileHeight(profile.bottom, profile.faces, target[0], target[1]);
+      const displayHeight = displaySamples[i][3];
+      const height = (base + displayHeight) * 0.5;
       branches.segment([x, trunk.ground_height + agl * 0.5, y],
-        [target[0], height, target[1]], Math.min(trunk.radius_px * 0.45, (target[3] - base) * 0.25),
+        [target[0], height, target[1]], Math.min(trunk.radius_px * 0.45, (displayHeight - base) * 0.25),
         sample, target, trunk.id, 'estimated-branch');
     }
   }

@@ -230,7 +230,7 @@ class ArchitecturalAssetTests(unittest.TestCase):
             self.assertTrue(mask[inside[1], inside[0]], "Interior side of each real boundary must be occupied")
             self.assertFalse(mask[outside[1], outside[0]], "No partition-cut wall is published")
 
-    def test_large_staircase_footprint_is_partitioned_not_dropped_for_pixel_edge_count(self):
+    def test_large_staircase_footprint_is_vectorized_not_dropped_for_pixel_edge_count(self):
         yy, xx = np.mgrid[:193, :225]
         ground = (10 + xx * 0.005 + yy * 0.002).astype(np.float32)
         mask = (yy >= 15) & (yy <= 175) & (xx >= 20 + yy // 2) & (xx <= 210 - yy % 2)
@@ -240,8 +240,9 @@ class ArchitecturalAssetTests(unittest.TestCase):
         source = self.fixture.structured()
         self.assertEqual(len(source.buildings["objects"]), 1)
         building = source.buildings["objects"][0]
-        self.assertGreater(len(building["footprint_parts"]), 1)
-        self.assertGreater(len(building["boundary_edges"]), reconstruction.MAX_MESH_RING_VERTICES)
+        self.assertLessEqual(len(building["polygon"]), reconstruction.MAX_MESH_RING_VERTICES)
+        self.assertLessEqual(building["mask"]["display_fit"]["max_boundary_shift_px"], 1)
+        self.assertGreaterEqual(building["mask"]["display_fit"]["source_mask_iou"], 0.98)
         with scene_source.open_source("fixture") as original:
             self.assertTrue(reconstruction._valid_building_packet(source.buildings, original))
         self.assertEqual(source.source["reconstruction"]["counts"]["replaced_terrain_pixels"], int(mask.sum()))
@@ -271,7 +272,8 @@ class ArchitecturalAssetTests(unittest.TestCase):
         count = len(np.unique(coordinates, axis=0))
         self.assertLess(count, len(coordinates))
         self.fixture.make_scene(heights, np.where(mask, 1, 4).astype(np.uint8))
-        with patch.object(reconstruction, "MAX_MESH_VERTICES", count):
+        with patch.object(reconstruction, "MAX_MESH_VERTICES", count), \
+                patch.object(reconstruction, "vector_footprint", return_value=None):
             source = self.fixture.structured()
         self.assertEqual(len(source.buildings["objects"]), 1)
         self.assertEqual(source.source["reconstruction"]["foundation"]["footprint_vertices"], count)
@@ -312,6 +314,22 @@ class ArchitecturalAssetTests(unittest.TestCase):
         self.assertEqual(source.buildings["objects"], [])
         self.assertEqual(source.source["reconstruction"]["foundation"]["rejections"]["foundation-not-below-roof"], 1)
         np.testing.assert_array_equal(source.terrain_surface, source.surface)
+
+    def test_multi_plane_architectural_fit_keeps_source_pixels_out_of_display_calibration(self):
+        yy, xx = np.mgrid[:49, :65]
+        x, y = (xx.ravel() - 32) / 32, (yy.ravel() - 24) / 24
+        heights = 20 + x + y - 3 * np.maximum(0, x - 0.1) - 2 * np.maximum(0, y + 0.1)
+        held_out = np.arange(len(x)) % 5 == 0
+        simple = reconstruction._robust_fit(reconstruction._design(x, y), heights)
+        score = reconstruction._source_score(heights[held_out] - reconstruction._design(x, y)[held_out] @ simple)
+        before = heights.copy()
+        fit = reconstruction._architectural_fit(x, y, heights, held_out, simple, None,
+                                               (32, 24), (32, 24), 0.25, score)
+        self.assertIsNotNone(fit)
+        self.assertEqual(fit["model"], "continuous-multi-plane")
+        self.assertEqual(len(fit["hinges"]), 2)
+        self.assertLess(fit["source_fit"]["held_out_trimmed_mae_native"], score)
+        np.testing.assert_array_equal(heights, before)
 
     def test_source_minus_agl_foundation_keeps_native_grade_and_no_zero_asl_guess(self):
         directory, expected_ground, heights, labels, mask = self.scene()
@@ -363,8 +381,14 @@ class ArchitecturalAssetTests(unittest.TestCase):
         directory = self.fixture.make_scene(heights, labels)
         self.add_agl(directory, heights, product="AGL", surface_is_agl=True)
         source = self.fixture.structured()
-        self.assertEqual(source.buildings["objects"], [])
-        np.testing.assert_array_equal(source.terrain_surface, source.surface)
+        self.assertEqual(len(source.buildings["objects"]), 1)
+        foundation = source.buildings["objects"][0]["foundation_fit"]
+        self.assertEqual(foundation["method"], "local-agl-zero-plane")
+        self.assertEqual(foundation["height_range"], [0.0, 0.0])
+        self.assertTrue(np.all(source.terrain_surface[labels == 1] == 0))
+        with scene_source.open_source("fixture") as original:
+            np.testing.assert_array_equal(original.surface, heights)
+            self.assertEqual(original.source["ground_reference"]["kind"], "local-plane")
 
     def test_assets_intersect_both_tiles_while_annotations_keep_centroid_ownership(self):
         yy, xx = np.mgrid[:129, :257]

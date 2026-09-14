@@ -10,6 +10,8 @@ import { createBuildingCoverage, coverageAt } from './buildingCoverage.js';
 import { buildCrowns } from './TreeCrowns.js';
 import { stitchTileEdges } from './seams.js';
 import { CanopyMaterials, CanopyMeshes } from './CanopyMeshes.js';
+import { CanopySurface, CanopySurfaceMaterials } from './CanopySurface.js';
+import { createSourceMask } from './sourceMask.js';
 import { fetchSceneAssetResponse, responseError } from '../../api.js';
 
 export const QUALITY = {
@@ -63,6 +65,7 @@ export class StreamingTerrain {
     this.materials = null;
     this.buildingMaterials = null;
     this.canopyMaterials = null;
+    this.canopySurfaceMaterials = null;
     this.store = null;
     this.manifest = null;
     this.nodes = new Map();
@@ -72,6 +75,7 @@ export class StreamingTerrain {
     this.relief = 1;
     this.buildingHeightFactor = 1;
     this.crispBuildings = false;
+    this.muteCanopyGround = true;
     this.ready = false;
     this.loading = false;
     this.dirty = true;
@@ -135,12 +139,17 @@ export class StreamingTerrain {
       if (this.mode === 'canopy' && manifest.source.reconstruction?.trees?.status !== 'available') this.mode = 'optical';
       if (!this.materials) this.materials = new TerrainMaterials(this.renderer, manifest);
       else this.materials.configure(manifest);
+      this.materials.setCanopyGroundMuted(this.muteCanopyGround);
       if (!this.buildingMaterials) this.buildingMaterials = new BuildingMaterials(this.materials.dummyColor, manifest);
       else this.buildingMaterials.configure(manifest);
       this.buildingMaterials.setHeightFactor(this.buildingHeightFactor);
       this.buildingMaterials.crisp = this.crispBuildings;
       if (!this.canopyMaterials) this.canopyMaterials = new CanopyMaterials(manifest);
       else this.canopyMaterials.configure(manifest);
+      if (!this.canopySurfaceMaterials) {
+        this.canopySurfaceMaterials = new CanopySurfaceMaterials(manifest,
+          this.materials.dummyHeight, this.materials.dummyColor, this.materials.dummyCoverage);
+      } else this.canopySurfaceMaterials.configure(manifest);
       const quality = QUALITY[this.quality];
       const store = new TileStore({
         load: (node, tileSignal) => this.loadTile(node, manifest, tileSignal),
@@ -159,6 +168,7 @@ export class StreamingTerrain {
       if (root.buildings) root.buildings.group.visible = this.mode !== 'prediction';
       if (root.crowns) root.crowns.group.visible = this.mode === 'canopy';
       if (root.canopies) root.canopies.group.visible = this.mode !== 'prediction';
+      if (root.canopySurface) root.canopySurface.mesh.visible = this.mode !== 'prediction';
       this.cover = ['0/0/0'];
       this.ready = true;
       this.loading = false;
@@ -173,10 +183,11 @@ export class StreamingTerrain {
   async loadTile(node, manifest, signal) {
     const size = manifest.height_samples;
     let bitmap, height, color, buildings, coverage, canopyBitmap, canopy, crowns, canopies, prediction, foliageBitmap, foliageColor;
+    let canopySupport, canopySurface;
     try {
       const architectural = Boolean(node.ground_url && node.meshes_url);
       const heightUrl = architectural ? node.ground_url : node.height_url;
-      const [h, rgb, packet, treeImage, crownPacket, foliagePacket, predictionPacket, foliageImage] = await Promise.all([
+      const [h, rgb, packet, treeImage, crownPacket, foliagePacket, predictionPacket, foliageImage, canopyHeights, supportPacket, canopyBase, canopyShell] = await Promise.all([
         fetchBytes(heightUrl, signal, size * size * 4),
         fetchBytes(node.color_url, signal, 2 * 1048576),
         architectural ? fetchBytes(node.meshes_url, signal, 2 * 1048576) : null,
@@ -184,7 +195,12 @@ export class StreamingTerrain {
         node.crowns_url ? fetchBytes(node.crowns_url, signal, 2 * 1048576) : null,
         node.foliage_url ? fetchBytes(node.foliage_url, signal, 4 * 1048576) : null,
         node.prediction_url && node.prediction_url !== heightUrl ? fetchBytes(node.prediction_url, signal, size * size * 4) : null,
-        node.canopy_color_url ? fetchBytes(node.canopy_color_url, signal, 1048576) : null,
+        node.canopy_color_url && !manifest.source.reconstruction?.trees?.geometry_parameters?.upper_surface
+          ? fetchBytes(node.canopy_color_url, signal, 1048576) : null,
+        node.canopy_height_url ? fetchBytes(node.canopy_height_url, signal, size * size * 4) : null,
+        node.canopy_support_url ? fetchBytes(node.canopy_support_url, signal, 4220000) : null,
+        node.canopy_base_url ? fetchBytes(node.canopy_base_url, signal, size * size * 4) : null,
+        node.canopy_shell_url ? fetchBytes(node.canopy_shell_url, signal, 4 * 1048576) : null,
       ]);
       if (h.buffer.byteLength !== size * size * 4) throw new Error(`Truncated height tile: ${node.id}`);
       const heights = new Float32Array(h.buffer);
@@ -232,17 +248,35 @@ export class StreamingTerrain {
         node, heights, renderHeights, bitmap, heightTexture: height, colorTexture: color,
         sourceHeights, predictionTexture: prediction,
         foliageBitmap, foliageColorTexture: foliageColor,
+        canopySupport: null, canopySurface: null,
         renderMinHeight: node.min_height, renderMaxHeight: node.max_height, stitchedVertices: 0, maxStitchChange: 0,
         canopyBitmap, canopyTexture: canopy,
         width, depth, objects: null, objectFailed: false, deferredVersion: -1,
         downloadBytes: h.buffer.byteLength + rgb.buffer.byteLength + (packet?.buffer.byteLength ?? 0) +
           (treeImage?.buffer.byteLength ?? 0) + (crownPacket?.buffer.byteLength ?? 0) + (foliagePacket?.buffer.byteLength ?? 0) +
-          (predictionPacket?.buffer.byteLength ?? 0) + (foliageImage?.buffer.byteLength ?? 0),
+          (predictionPacket?.buffer.byteLength ?? 0) + (foliageImage?.buffer.byteLength ?? 0) +
+          (canopyHeights?.buffer.byteLength ?? 0) + (supportPacket?.buffer.byteLength ?? 0) +
+          (canopyBase?.buffer.byteLength ?? 0) + (canopyShell?.buffer.byteLength ?? 0),
         bytes: heights.byteLength * 3 + (sourceHeights ? sourceHeights.byteLength * (sourceHeights === heights ? 1 : 2) : 0) +
           Math.ceil(bitmap.width * bitmap.height * 4 * (1 + 4 / 3)) +
           (foliageBitmap ? Math.ceil(foliageBitmap.width * foliageBitmap.height * 4 * (1 + 4 / 3)) : 0) +
           (canopyBitmap ? canopyBitmap.width * canopyBitmap.height * 8 : 0),
       };
+      if (supportPacket && canopyHeights) {
+        canopySupport = createSourceMask(supportPacket.buffer, manifest.source, node);
+        tile.canopySupport = canopySupport;
+        const upper = new Float32Array(canopyHeights.buffer);
+        const shell = canopyShell ? JSON.parse(new TextDecoder().decode(canopyShell.buffer)) : null;
+        if (upper.length !== size * size || !upper.every(Number.isFinite)) throw new Error('Invalid canopy surface heights');
+        if (shell || canopySupport.data.some((value) => value > 0)) {
+          canopySurface = new CanopySurface(upper, tile, manifest,
+            this.grid, this.canopySurfaceMaterials, this.mode === 'prediction' ? 'optical' : this.mode,
+            canopyBase ? new Float32Array(canopyBase.buffer) : null,
+            shell);
+          tile.canopySurface = canopySurface;
+        }
+        tile.bytes += canopySupport.bytes + (canopySurface?.bytes ?? 0);
+      }
       if (packet) {
         const payload = JSON.parse(new TextDecoder().decode(packet.buffer));
         if (payload.scene_id !== manifest.scene_id || payload.revision !== manifest.revision || payload.tile_id !== node.id) {
@@ -292,6 +326,7 @@ export class StreamingTerrain {
       if (buildings) this.group.add(buildings.group);
       if (crowns) this.group.add(crowns.group);
       if (canopies) this.group.add(canopies.group);
+      if (canopySurface) this.group.add(canopySurface.mesh);
       return tile;
     } catch (error) {
       height?.dispose();
@@ -306,6 +341,8 @@ export class StreamingTerrain {
       canopyBitmap?.close();
       crowns?.dispose();
       canopies?.dispose();
+      canopySurface?.dispose();
+      canopySupport?.texture.dispose();
       throw error;
     }
   }
@@ -328,10 +365,13 @@ export class StreamingTerrain {
     this.materials.release(tile);
     this.buildingMaterials?.release(tile);
     this.canopyMaterials?.release(tile);
+    this.canopySurfaceMaterials?.release(tile);
     tile.objects?.dispose();
     tile.buildings?.dispose();
     tile.crowns?.dispose();
     tile.canopies?.dispose();
+    tile.canopySurface?.dispose();
+    tile.canopySupport?.texture.dispose();
     tile.coverage?.texture.dispose();
     tile.heightTexture.dispose();
     tile.predictionTexture?.dispose();
@@ -355,6 +395,8 @@ export class StreamingTerrain {
     tile.coverage = null;
     tile.crowns = null;
     tile.canopies = null;
+    tile.canopySurface = null;
+    tile.canopySupport = null;
     tile.canopyTexture = null;
     tile.canopyBitmap = null;
     tile.sourceHeights = null;
@@ -366,6 +408,22 @@ export class StreamingTerrain {
   stitchCover(cover) {
     const tiles = cover.map((id) => this.store.get(id));
     const prepared = stitchTileEdges(tiles, this.manifest);
+    const canopyTiles = tiles.map((tile) => tile.canopySurface).filter(Boolean);
+    const canopyEdges = stitchTileEdges(canopyTiles, this.manifest);
+    const lowerEdges = stitchTileEdges(canopyTiles.map((surface) => ({ node: surface.node, heights: surface.lowerHeights })), this.manifest);
+    for (const surface of canopyTiles) {
+      const stitched = canopyEdges.get(surface.node.id);
+      const lower = lowerEdges.get(surface.node.id);
+      surface.renderMinHeight = stitched.min;
+      surface.renderMaxHeight = stitched.max;
+      if (stitched.heights.some((height, i) => height !== surface.renderHeights[i]) ||
+          lower.heights.some((height, i) => height !== surface.renderLowerHeights[i])) {
+        surface.renderHeights.set(stitched.heights);
+        surface.renderLowerHeights.set(lower.heights);
+        surface.heightTexture.needsUpdate = true;
+        surface.updateNormals();
+      }
+    }
     for (const tile of tiles) {
       const stitched = prepared.get(tile.node.id);
       const changed = stitched.heights.some((value, index) => value !== tile.renderHeights[index]);
@@ -459,6 +517,10 @@ export class StreamingTerrain {
       if (tile.canopies) {
         tile.canopies.group.visible = visible && this.mode !== 'prediction';
         if (this.mode !== 'prediction') tile.canopies.setMode(this.mode);
+      }
+      if (tile.canopySurface) {
+        tile.canopySurface.mesh.visible = visible && this.mode !== 'prediction';
+        if (this.mode !== 'prediction') tile.canopySurface.setMode(this.mode);
       }
     }
     this.cover = cover;
@@ -589,6 +651,10 @@ export class StreamingTerrain {
           entry.resource.canopies.group.visible = mode !== 'prediction' && this.cover.includes(entry.resource.node.id);
           if (mode !== 'prediction') entry.resource.canopies.setMode(mode);
         }
+        if (entry.resource.canopySurface) {
+          entry.resource.canopySurface.mesh.visible = mode !== 'prediction' && this.cover.includes(entry.resource.node.id);
+          if (mode !== 'prediction') entry.resource.canopySurface.setMode(mode);
+        }
         if (entry.resource.crowns) entry.resource.crowns.group.visible = mode === 'canopy' && this.cover.includes(entry.resource.node.id);
       }
     }
@@ -612,6 +678,12 @@ export class StreamingTerrain {
     this.invalidate();
   }
 
+  setCanopyGroundMuted(value) {
+    this.muteCanopyGround = Boolean(value);
+    this.materials?.setCanopyGroundMuted(this.muteCanopyGround);
+    this.invalidate();
+  }
+
   updateDisplayRange(root = this.store?.get('0/0/0')) {
     if (!this.manifest) return;
     const [low, high] = this.manifest.height_range;
@@ -622,6 +694,7 @@ export class StreamingTerrain {
     this.materials?.configure(this.manifest);
     this.buildingMaterials?.configure(this.manifest);
     this.canopyMaterials?.configure(this.manifest);
+    this.canopySurfaceMaterials?.configure(this.manifest);
   }
 
   setBuildingDisplay(heightFactor, crisp = this.crispBuildings) {
@@ -715,6 +788,8 @@ export class StreamingTerrain {
       if (nearer(building)) nearest = building;
       const canopy = tile.canopies?.pick(ray, this.relief);
       if (nearer(canopy)) nearest = canopy;
+      const canopySurface = tile.canopySurface?.pick(ray, this.relief);
+      if (nearer(canopySurface)) nearest = canopySurface;
       const hit = intersectTile(ray, tile, this.manifest, this.relief,
         tile.coverage ? (point) => !coverageAt(tile.coverage, this.manifest, point.x, point.z) : null);
       if (hit && ['terrain', 'canopy'].includes(this.manifest.source.representation)) hit.representation = 'terrain-ground';
@@ -758,6 +833,7 @@ export class StreamingTerrain {
     let stitchedVertices = 0, maxStitchChange = 0;
     let foliageSamples = 0, estimatedStems = 0, foliageTriangles = 0;
     let crownMeshes = 0, estimatedBranches = 0, unresolvedCanopyPatches = 0;
+    let canopySurfaceTriangles = 0;
     const buildingIds = new Set();
     for (const id of this.cover) {
       const tile = this.store?.get(id);
@@ -779,6 +855,7 @@ export class StreamingTerrain {
         crownMeshes += tile?.canopies?.crowns ?? 0;
         estimatedBranches += tile?.canopies?.branches ?? 0;
         unresolvedCanopyPatches += tile?.canopies?.unresolvedPatches ?? 0;
+        canopySurfaceTriangles += tile?.canopySurface?.triangles ?? 0;
       }
     }
     return {
@@ -793,7 +870,7 @@ export class StreamingTerrain {
       terrainRepresentation: this.manifest?.tiles[0]?.ground_url ? 'ground-with-building-meshes' : 'height-surface',
       canopyReliefVisible: this.manifest?.source.representation === 'structured',
       canopyGeometryVisible: this.manifest?.source.representation === 'canopy',
-      foliageSamples, estimatedStems, foliageTriangles,
+      foliageSamples, estimatedStems, foliageTriangles: foliageTriangles + canopySurfaceTriangles, canopySurfaceTriangles,
       crownMeshes, estimatedBranches, unresolvedCanopyPatches,
       sharedGeometryBytes: (this.grid.userData.bytes + this.flatGrid.userData.bytes) * 2,
       footprintObjects, objectRequests: this.objectRequests.size,
@@ -842,6 +919,7 @@ export class StreamingTerrain {
     this.materials?.dispose();
     this.buildingMaterials?.dispose();
     this.canopyMaterials?.dispose();
+    this.canopySurfaceMaterials?.dispose();
     this.grid.dispose();
     this.flatGrid.dispose();
     this.group.removeFromParent();

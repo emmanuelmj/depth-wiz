@@ -1,3 +1,5 @@
+import { sourceMaskLayout } from './sourceMask.js';
+
 const finite = (value) => typeof value === 'number' && Number.isFinite(value);
 
 export function validateManifest(value) {
@@ -56,6 +58,16 @@ export function validateManifest(value) {
     if (tile.canopy_url || tile.crowns_url) urls.push('canopy_url', 'crowns_url');
     if (tile.canopy_color_url) urls.push('canopy_color_url');
     if (source.representation === 'canopy') {
+      if (source.reconstruction?.trees?.geometry_parameters?.surface_fallback) {
+        const layout = sourceMaskLayout(source, tile.bounds), support = tile.canopy_support;
+        if (!support || support.encoding !== 'uint8:0=none,128=crown,255=surface' ||
+            support.origin?.[0] !== layout.originX || support.origin?.[1] !== layout.originY ||
+            support.size?.[0] !== layout.cols || support.size?.[1] !== layout.rows) {
+          throw new Error(`Canopy support metadata missing or misaligned for ${tile.id}`);
+        }
+        urls.push('canopy_height_url', 'canopy_support_url');
+        if (source.reconstruction.trees.geometry_parameters.shell) urls.push('canopy_base_url', 'canopy_shell_url');
+      }
       if (source.reconstruction?.trees?.geometry_parameters?.optical_texture && !tile.canopy_color_url) {
         throw new Error(`Source-projected canopy texture missing for ${tile.id}`);
       }

@@ -1,5 +1,6 @@
 import math
 import json
+import hashlib
 import shutil
 import uuid
 import numpy as np
@@ -12,8 +13,11 @@ from pydantic import BaseModel, Field
 from backend.db import queries
 from backend.services.scene_source import DATA_ROOT, finite_number, open_source, read_stats, resolve_asset, scene_row
 from backend.services.uploads import MAX_UPLOAD_BYTES, ingest_aligned_height, validate_optical
+from backend.services.source_identity import identify_hash
 
 UPLOAD_ROOT = DATA_ROOT / "uploads"
+BENCHMARK_ROOT = Path(__file__).resolve().parents[1] / "static" / "benchmarks"
+HEIGHT_EVALUATION_ROOT = Path(__file__).resolve().parents[2] / "training" / "evaluation"
 
 router = APIRouter(prefix="/api", tags=["DepthWizard APIs"])
 
@@ -50,6 +54,8 @@ def list_scenes():
             units = "relative"
         calibrated = bool(metadata.get("calibrated", stats.get("calibrated", False))) and units == "m"
         product = metadata.get("product", stats.get("product", "unknown"))
+        identity = identify_hash((metadata.get("semantic_prediction") or {}).get("rgb_sha256"),
+                                 metadata.get("width"), metadata.get("height"))
         result.append({
             "id": s["id"],
             "name": s["name"],
@@ -57,6 +63,8 @@ def list_scenes():
             "is_georeferenced": bool(s["is_georeferenced"]),
             "thumbnail_url": s["optical_path"],
             "units": units, "product": product, "calibrated": calibrated and product != "rDSM",
+            "model_run": (metadata.get("model") or {}).get("run"),
+            "gsd_m": metadata.get("gsd_m") if metadata.get("gsd_source") else identity["gsd_m"] if identity else None,
             "min_elevation_m": s["min_elevation_m"] if units == "m" else None,
             "max_elevation_m": s["max_elevation_m"] if units == "m" else None
         })
@@ -267,42 +275,114 @@ def generate_transect(scene_id: str, body: TransectRequest):
 
 @router.get("/benchmarks")
 def get_benchmarks():
-    """Measured accuracy of the deployed models on the held-out GAMUS test split (native resolution, sliding-window
-    inference, no TTA), straight from the training workflow's evaluation JSON in backend/static/benchmarks/.
-    Metrics: RMSE / MAE (m), Pearson r, and the fraction of pixels within 1 m / 3 m of the LiDAR-derived truth."""
-    bench_dir = Path(__file__).resolve().parents[1] / "static" / "benchmarks"
+    """Recorded AGL evaluations, identified by run and reference selection rather than ranked across protocols."""
     runs = []
-    for p in sorted(bench_dir.glob("*.json")):
+    files = [*BENCHMARK_ROOT.glob("*.json"), *HEIGHT_EVALUATION_ROOT.glob("*.json")]
+    for p in sorted(files):
         try:
+            if p.stat().st_size > 1024 * 1024:
+                raise ValueError("Report exceeds 1 MiB")
             d = json.loads(p.read_text())
-        except Exception:  # noqa: BLE001
-            continue
-        o = d.get("overall", {})
+            if not isinstance(d, dict) or not isinstance(d.get("overall"), dict):
+                raise ValueError("Report needs overall metrics")
+            compact = d.get("schema") == "depth-wiz.metric-height-summary"
+            if p.parent == HEIGHT_EVALUATION_ROOT and not compact:
+                raise ValueError("Unsupported height-evaluation summary")
+            if compact:
+                if (d.get("schema_version") != 1 or d.get("status") != "complete"
+                        or d.get("task") != "metric-height-evaluation"
+                        or d.get("product") != "AGL" or d.get("units") != "m"):
+                    raise ValueError("Height summary must describe completed metric AGL evaluation")
+                encoded = json.dumps({key: value for key, value in d.items() if key != "content_sha256"},
+                                     sort_keys=True, allow_nan=False).encode()
+                if hashlib.sha256(encoded).hexdigest() != d.get("content_sha256"):
+                    raise ValueError("Height summary content does not match its checksum")
+                for key in ("prediction_protocol", "metric_definitions"):
+                    value = d.get(key)
+                    if (not isinstance(value, dict) or hashlib.sha256(
+                            json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest() != d.get(key + "_sha256")):
+                        raise ValueError("Height summary protocol identity is invalid")
+                coverage, tile_ids = d.get("coverage"), d.get("tile_ids")
+                if (not isinstance(coverage, dict) or not isinstance(tile_ids, list) or not tile_ids
+                        or not all(isinstance(tile_id, str) for tile_id in tile_ids)
+                        or len(set(tile_ids)) != len(tile_ids)
+                        or coverage.get("completed_tiles") != len(tile_ids)
+                        or coverage.get("expected_tiles") != len(tile_ids)
+                        or coverage.get("pixels") != d["overall"].get("pixels")):
+                    raise ValueError("Height summary has incomplete reference coverage")
+                for key in ("checkpoint_sha256", "model_config_sha256", "dataset_fingerprint"):
+                    if d.get(key) is None:
+                        raise ValueError("Height summary is missing its model or data identity")
+        except (OSError, ValueError) as exc:
+            raise HTTPException(503, f"Recorded evaluation is invalid: {p.name}") from exc
+        for key in ("checkpoint_sha256", "model_config_sha256", "dataset_fingerprint"):
+            value = d.get(key)
+            if value is not None and (not isinstance(value, str) or len(value) != 64 or
+                                      any(char not in "0123456789abcdef" for char in value)):
+                raise HTTPException(503, f"Invalid {key} in recorded evaluation {p.name}")
+
+        def metric(values, key, *, lower=0, upper=None):
+            value = values.get(key)
+            if value is None:
+                return None
+            if not finite_number(value) or value < lower or upper is not None and value > upper:
+                raise HTTPException(503, f"Invalid {key} in recorded evaluation {p.name}")
+            return round(value, 6)
+
+        def scores(values):
+            if not isinstance(values, dict):
+                raise HTTPException(503, f"Invalid metric stratum in {p.name}")
+            return {
+                "rmse_m": metric(values, "rmse_m" if compact else "rmse"),
+                "mae_m": metric(values, "mae_m" if compact else "mae"),
+                "bias_m": metric(values, "bias_m", lower=-math.inf),
+                "pearson_r": metric(values, "pearson_r", lower=-1, upper=1),
+                "within_1m": metric(values, "within_1m" if compact else "delta1m", upper=1),
+                "within_3m": metric(values, "within_3m" if compact else "delta3m", upper=1),
+                "pixels": values.get("pixels"), "tiles": values.get("tiles"),
+            }
+
+        overall = scores(d["overall"])
+        if compact:
+            overall["tiles"] = d["coverage"]["completed_tiles"]
+        cities = d.get("per_city", {})
+        classes = d.get("per_class", {})
+        if not isinstance(cities, dict) or not isinstance(classes, dict):
+            raise HTTPException(503, f"Invalid evaluation strata in {p.name}")
+        strata = [{"landscape_type": "All valid reference pixels", **overall}]
+        strata.extend({"landscape_type": name, **scores(values.get("overall") if compact and isinstance(values, dict) else values)}
+                      for name, values in sorted(cities.items()))
+        strata.extend({"landscape_type": f"Gold {name} pixels", **scores(values)}
+                      for name, values in sorted(classes.items()))
         runs.append({
-            "run": p.stem.replace("-eval", "").replace("-test-plain", "").replace("-test-tta", " (TTA)"),
+            "id": p.stem,
+            "run": d.get("run") or p.stem.replace("-eval", "").replace("-test-plain", "").replace("-test-tta", " (TTA)"),
             "split": d.get("split", "test"),
-            "tiles": o.get("tiles"),
-            "tta": d.get("tta", False),
-            "rmse_m": round(o.get("rmse", 0), 3), "mae_m": round(o.get("mae", 0), 3),
-            "pearson_r": round(o.get("pearson_r", 0), 3),
-            "within_1m": round(o.get("delta1m", 0), 3), "within_3m": round(o.get("delta3m", 0), 3),
-            "stratified_results": [
-                {"landscape_type": {"DC": "Washington DC - dense urban / high-rise", "NYC": "New York - very dense urban",
-                                    "PHL": "Philadelphia - suburban / low-rise"}.get(c, c),
-                 "scene_name": c, "tiles": m.get("tiles"), "rmse_m": round(m["rmse"], 3), "mae_m": round(m["mae"], 3),
-                 "pearson_r": round(m["pearson_r"], 3), "within_3m": round(m.get("delta3m", 0), 3)}
-                for c, m in sorted(d.get("per_city", {}).items())
-            ],
+            "tta": d["prediction_protocol"].get("tta", False) if compact else d.get("tta", False),
+            "checkpoint_sha256": d.get("checkpoint_sha256"),
+            "model_config_sha256": d.get("model_config_sha256"),
+            "dataset_fingerprint": d.get("dataset_fingerprint"),
+            "dataset_revision": d.get("dataset_revision"),
+            "protocol": d.get("prediction_protocol") if compact else d.get("protocol"),
+            "prediction_protocol_sha256": d.get("prediction_protocol_sha256"),
+            "metric_definitions_sha256": d.get("metric_definitions_sha256"),
+            "evaluation_id": d.get("evaluation_id"),
+            "content_sha256": d.get("content_sha256"),
+            "promotable": d.get("promotable"),
+            "note": ("Frozen official-test subset; GOLD classes define the strata. No calibration was fitted. "
+                     "This measures estimated AGL, not absolute DSM, unseen-city generalization or deployment approval."
+                     if compact else d.get("note")),
+            **overall,
+            "stratified_results": strata,
         })
-    runs.sort(key=lambda r: r["rmse_m"])
-    best = runs[0] if runs else None
+    selected = runs[0] if runs else None
     return {
-        "validation_dataset": "GAMUS test split (Xiong et al. 2023): 0.33 m aerial RGB vs LiDAR-derived height above ground",
-        "note": "Measured, not tuned on: held-out tiles never seen in training. Native-resolution sliding-window inference.",
-        "summary_metrics": ({"best_run": best["run"], "overall_rmse_m": best["rmse_m"], "overall_mae_m": best["mae_m"],
-                             "overall_pearson_r": best["pearson_r"], "within_3m": best["within_3m"]} if best else None),
+        "validation_dataset": "Recorded GAMUS height-above-ground evaluations",
+        "note": "Each report has its own checkpoint, tile selection and protocol. These are not uploaded-scene accuracy scores; reports are not ranked across different selections.",
+        "summary_metrics": ({"run": selected["run"], "overall_rmse_m": selected["rmse_m"], "overall_mae_m": selected["mae_m"],
+                             "overall_pearson_r": selected["pearson_r"], "within_3m": selected["within_3m"]} if selected else None),
         "runs": runs,
-        "stratified_results": best["stratified_results"] if best else [],
+        "stratified_results": selected["stratified_results"] if selected else [],
     }
 
 

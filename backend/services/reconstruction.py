@@ -16,6 +16,7 @@ from fastapi import HTTPException
 from scipy import ndimage
 
 from backend.services import semantic_model
+from backend.services.building_footprints import inside_ring as _inside_ring, vector_footprint
 from backend.services.building_roofs import (
     GRID_MODEL, MAX_GRID_CELLS, MAX_GRID_VERTICES, MIN_GRID_SAMPLES, fit_grid, grid_values, roof_grid,
 )
@@ -26,7 +27,7 @@ from backend.services.scene_stream import (
     _contour_rings, _polygon_area, _simple_polygon, _simplify,
 )
 
-ALGORITHM_VERSION = "semantic-interior-indexed-building-roofs-trees-v10"
+ALGORITHM_VERSION = "semantic-vector-architectural-roofs-v11.1"
 CACHE_ROOT = DATA_ROOT / "reconstruction"
 MAX_CACHE_BYTES = 64 * 1024 * 1024
 MAX_CACHE_SCENES = 2
@@ -77,8 +78,8 @@ def _components(mask: np.ndarray):
 def _design(x: np.ndarray, y: np.ndarray, hinge: tuple | None = None) -> np.ndarray:
     columns = [np.ones_like(x), x, y]
     if hinge is not None:
-        dx, dy, pivot = hinge
-        columns.append(np.maximum(0, dx * x + dy * y - pivot))
+        for dx, dy, pivot in np.atleast_2d(hinge):
+            columns.append(np.maximum(0, dx * x + dy * y - pivot))
     return np.column_stack(columns)
 
 
@@ -103,6 +104,57 @@ def _robust_fit(design: np.ndarray, heights: np.ndarray) -> np.ndarray | None:
 def _source_score(residual: np.ndarray) -> float:
     ordered = np.sort(np.abs(residual))
     return float(np.mean(ordered[:max(1, int(len(ordered) * 0.9))]))
+
+def _architectural_fit(x, y, heights, held_out, coefficients, hinge, center, span, tolerance, simple_score):
+    def accepted(fitted, hinges, score):
+        residual = heights - _design(x, y, hinges) @ fitted
+        quantile_error = float(np.max(np.abs(np.percentile(heights - residual, (2, 98)) -
+                                             np.percentile(heights, (2, 98)))))
+        if (score > tolerance or quantile_error > tolerance or
+                np.percentile(np.abs(residual), 95) > tolerance * 2):
+            return None
+        multi = hinges is not None and np.ndim(hinges) == 2
+        result = {
+            "model": "continuous-multi-plane" if multi else "continuous-two-plane" if hinges is not None else "robust-plane",
+            "coefficients": fitted.tolist(), "origin_px": list(center), "scale_px": list(span),
+            "height_range": [float(heights.min()), float(heights.max())],
+            "source_fit": {
+                "held_out_trimmed_mae_native": score, "p95_abs_native": float(np.percentile(np.abs(residual), 95)),
+                "max_abs_native": float(np.max(np.abs(residual))), "quantile_error_native": quantile_error,
+                "acceptance_tolerance_native": tolerance,
+                "meaning": "Architectural display fit to source roof interior, not ground-truth height accuracy",
+            },
+        }
+        result["hinges" if multi else "hinge"] = np.asarray(hinges).tolist() if hinges is not None else None
+        return result
+
+    simple = accepted(coefficients, hinge, simple_score)
+    if simple is not None:
+        return simple
+    covariance = np.cov(np.stack((x * span[0], y * span[1])))
+    major = np.linalg.eigh(covariance)[1][:, -1]
+    first = major * np.asarray(span)
+    second = np.array([-major[1], major[0]]) * np.asarray(span)
+    first /= np.linalg.norm(first)
+    second /= np.linalg.norm(second)
+    projected = [first[0] * x + first[1] * y, second[0] * x + second[1] * y]
+    best = None
+    for a in np.quantile(projected[0], (0.35, 0.5, 0.65)):
+        for b in np.quantile(projected[1], (0.35, 0.5, 0.65)):
+            hinges = [[*first, float(a)], [*second, float(b)]]
+            design = _design(x, y, hinges)
+            fitted = _robust_fit(design[~held_out], heights[~held_out])
+            if fitted is None:
+                continue
+            score = _source_score(heights[held_out] - design[held_out] @ fitted)
+            if score >= simple_score * 0.65 or best is not None and score >= best["source_fit"]["held_out_trimmed_mae_native"]:
+                continue
+            fitted = _robust_fit(design, heights)
+            if fitted is not None:
+                candidate = accepted(fitted, hinges, score)
+                if candidate is not None:
+                    best = candidate
+    return best
 
 
 def _roof_fit(surface: np.ndarray, occupied: np.ndarray, region: tuple, sample_budget: int, *, compact=False):
@@ -134,9 +186,12 @@ def _roof_fit(surface: np.ndarray, occupied: np.ndarray, region: tuple, sample_b
     if len(heights) >= 64:
         # A continuous two-plane hinge is accepted only for substantial held-out
         # SOURCE-fit improvement. It does not imply a surveyed/ground-truth roof.
-        covariance = np.cov(np.stack((x, y)))
+        covariance = np.cov(np.stack((px, py)))
         major = np.linalg.eigh(covariance)[1][:, -1]
-        directions = [(1.0, 0.0), (0.0, 1.0), (float(major[0]), float(major[1]))]
+        major_direction = major * np.asarray(span)
+        minor_direction = np.array([-major[1], major[0]]) * np.asarray(span)
+        directions = [(1.0, 0.0), (0.0, 1.0), *(tuple(direction / np.linalg.norm(direction))
+                                               for direction in (major_direction, minor_direction))]
         for dx, dy in directions:
             projection = dx * x + dy * y
             for pivot in np.quantile(projection, (0.35, 0.5, 0.65)):
@@ -175,6 +230,8 @@ def _roof_fit(surface: np.ndarray, occupied: np.ndarray, region: tuple, sample_b
                           float(np.max(np.abs(heights))) * np.finfo(np.float32).eps * 8, 1e-5))
     local_grid = None
     simple_score = best[0]
+    simple_coefficients = coefficients.copy()
+    simple_hinge = hinge
     simple_quantile_error = float(np.max(np.abs(np.percentile(heights - residual, (2, 98)) -
                                                np.percentile(heights, (2, 98)))))
     budget_selected_simple = False
@@ -236,6 +293,10 @@ def _roof_fit(surface: np.ndarray, occupied: np.ndarray, region: tuple, sample_b
             if compact else
             f"Coarsest 4/8/16-cell candidate within {ROOF_GRID_TARGET_FRACTION:.0%} of interior range or 3x roughness; "
             "otherwise best bounded candidate satisfying the unchanged roof acceptance tolerance.")
+        architectural = _architectural_fit(x, y, heights, held_out, simple_coefficients, simple_hinge,
+                                           center, span, tolerance, simple_score)
+        if architectural is not None:
+            fit["architectural_fit"] = architectural
     return fit, len(heights)
 
 
@@ -244,22 +305,7 @@ def _roof_values(fit: dict, x: np.ndarray, y: np.ndarray) -> np.ndarray:
         return grid_values(fit["grid"], x, y)
     nx = (x - fit["origin_px"][0]) / fit["scale_px"][0]
     ny = (y - fit["origin_px"][1]) / fit["scale_px"][1]
-    return _design(nx, ny, fit.get("hinge")) @ np.asarray(fit["coefficients"])
-
-
-def _inside_ring(points: np.ndarray, ring: np.ndarray) -> np.ndarray:
-    inside = np.zeros(len(points), bool)
-    boundary = np.zeros(len(points), bool)
-    x, y = points.T
-    for a, b in zip(ring, np.roll(ring, -1, axis=0)):
-        dx, dy = b - a
-        cross = (x - a[0]) * dy - (y - a[1]) * dx
-        boundary |= ((np.abs(cross) < 1e-8)
-                     & (x >= min(a[0], b[0]) - 1e-8) & (x <= max(a[0], b[0]) + 1e-8)
-                     & (y >= min(a[1], b[1]) - 1e-8) & (y <= max(a[1], b[1]) + 1e-8))
-        if dy:
-            inside ^= ((a[1] > y) != (b[1] > y)) & (x < a[0] + (y - a[1]) * dx / dy)
-    return inside | boundary
+    return _design(nx, ny, fit.get("hinges") or fit.get("hinge")) @ np.asarray(fit["coefficients"])
 
 
 def _mesh_polygons(occupied: np.ndarray, region: tuple, width: int, height: int) -> list[np.ndarray] | None:
@@ -431,10 +477,10 @@ def _roof_check_points(fit: dict, polygons: list[np.ndarray]) -> np.ndarray:
     rings = [(polygon - origin) / scale for polygon in polygons]
     planes = [np.asarray(fit["coefficients"][:3])]
     lines = []
-    if fit["hinge"] is not None:
-        dx, dy, pivot = fit["hinge"]
+    hinges = fit.get("hinges") or ([fit["hinge"]] if fit.get("hinge") is not None else [])
+    for i, (dx, dy, pivot) in enumerate(hinges):
         hinge = np.asarray([-pivot, dx, dy])
-        planes.append(planes[0] + fit["coefficients"][3] * hinge)
+        planes.extend([plane + fit["coefficients"][3 + i] * hinge for plane in planes[:]])
         lines.append(hinge)
     for plane in planes:
         for limit in fit["height_range"]:
@@ -558,8 +604,15 @@ def _architectural_assets(source: SceneSource, semantics: semantic_model.Semanti
             break
         occupied = components[region] == index
         roof = roof_fits[index]
-        parts, used_work = _partition_footprint(occupied, region, source.width, source.height, roof,
-                                              work_budget=MAX_PARTITION_WORK_PIXELS - partition_work)
+        vector = (vector_footprint(occupied, region, source.width, source.height,
+                                  max_rings=MAX_MESH_RINGS, max_vertices=MAX_MESH_RING_VERTICES,
+                                  max_total_vertices=MAX_BUILDING_VERTICES)
+                  if occupied.size <= MAX_PARTITION_WORK_PIXELS - partition_work else None)
+        if vector is not None:
+            parts, used_work = [vector[0]], occupied.size
+        else:
+            parts, used_work = _partition_footprint(occupied, region, source.width, source.height, roof,
+                                                  work_budget=MAX_PARTITION_WORK_PIXELS - partition_work)
         partition_work += used_work
         if parts is None or partition_work > MAX_PARTITION_WORK_PIXELS:
             limited = True
@@ -586,6 +639,13 @@ def _architectural_assets(source: SceneSource, semantics: semantic_model.Semanti
         if foundation is None:
             rejected[reason] += 1
             continue
+        if roof.get("architectural_fit"):
+            alternate = roof["architectural_fit"]
+            points = np.unique(np.concatenate([_roof_check_points(alternate, rings) for rings in parts]), axis=0)
+            top = np.clip(_roof_values(alternate, points[:, 0], points[:, 1]), *alternate["height_range"])
+            bottom = _roof_values(foundation, points[:, 0], points[:, 1])
+            if np.any(top <= bottom + 1e-5):
+                roof = {key: value for key, value in roof.items() if key != "architectural_fit"}
         yy, xx = np.nonzero(occupied)
         px, py = xx + region[1].start, yy + region[0].start
         ground = _roof_values(foundation, px, py).astype(np.float32)
@@ -598,8 +658,7 @@ def _architectural_assets(source: SceneSource, semantics: semantic_model.Semanti
                                     + np.packbits(occupied).tobytes()).hexdigest()[:20]
         probability = semantics.confidence[py, px]
         building = {"id": identifier, "kind": "building", "polygon": polygon, "holes": holes,
-                    "bounds_px": [max(0, region[1].start - 0.5), max(0, region[0].start - 0.5),
-                                  min(source.width - 1, region[1].stop - 0.5), min(source.height - 1, region[0].stop - 0.5)],
+                    "bounds_px": [*coordinates.min(axis=0).tolist(), *coordinates.max(axis=0).tolist()],
                     "roof_fit": roof, "foundation_fit": foundation, "estimated": True,
                     "label": "Estimated source-fitted building roof and walls; learned footprint, not surveyed geometry",
                     "mask": {"source_pixels": len(px), "confidence_threshold": semantics.threshold,
@@ -614,6 +673,9 @@ def _architectural_assets(source: SceneSource, semantics: semantic_model.Semanti
             building["boundary_edges"] = edges
             building["mask"]["boundary_method"] = "Exact confident pixel-edge partitions; union minus every part's holes"
         building["mask"]["partition_count"] = len(parts)
+        if vector is not None:
+            building["mask"]["display_fit"] = vector[1]
+            building["mask"]["boundary_method"] = "Bounded vector outer ring; original courtyard holes"
         buildings.append(building)
         # Publication and removal share this accepted record: no footprint is
         # lowered when its complete replacement cannot be represented.
@@ -1142,8 +1204,14 @@ def _valid_building_packet(packet: dict, source: SceneSource) -> bool:
         polygon = np.concatenate(outer)
         if bounds.shape != (4,) or not np.array_equal(bounds, [*polygon.min(axis=0), *polygon.max(axis=0)]):
             return False
-        for name in ("roof_fit", "foundation_fit"):
-            fit = building[name]
+        fits = [(name, building[name]) for name in ("roof_fit", "foundation_fit")]
+        alternate = building["roof_fit"].get("architectural_fit")
+        if alternate is not None:
+            if (not isinstance(alternate, dict) or alternate.get("architectural_fit") is not None
+                    or alternate.get("model") not in ("robust-plane", "continuous-two-plane", "continuous-multi-plane")):
+                return False
+            fits.append(("architectural_fit", alternate))
+        for name, fit in fits:
             if len(fit["origin_px"]) != 2 or len(fit["scale_px"]) != 2 or len(fit["height_range"]) != 2:
                 return False
             values = [*fit["origin_px"], *fit["scale_px"], *fit["height_range"]]
@@ -1163,12 +1231,12 @@ def _valid_building_packet(packet: dict, source: SceneSource) -> bool:
                 values += [*grid["x"], *grid["y"], *grid["heights"]]
             else:
                 coefficients = fit["coefficients"]
-                hinge = fit.get("hinge")
-                if (fit["model"] not in ("robust-plane", "continuous-two-plane")
-                        or len(coefficients) != (4 if hinge is not None else 3)
-                        or (hinge is not None and (name != "roof_fit" or len(hinge) != 3))):
+                hinges = fit.get("hinges") or ([fit["hinge"]] if fit.get("hinge") is not None else [])
+                if (fit["model"] not in ("robust-plane", "continuous-two-plane", "continuous-multi-plane")
+                        or len(hinges) > 2 or len(coefficients) != 3 + len(hinges)
+                        or (hinges and (name == "foundation_fit" or any(len(hinge) != 3 for hinge in hinges)))):
                     return False
-                values += [*coefficients, *(hinge or [])]
+                values += [*coefficients, *[value for hinge in hinges for value in hinge]]
             if (not np.isfinite(values).all() or min(fit["scale_px"]) <= 0
                     or fit["height_range"][0] > fit["height_range"][1]):
                 return False

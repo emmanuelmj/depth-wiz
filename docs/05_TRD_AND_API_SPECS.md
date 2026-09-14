@@ -35,6 +35,10 @@ values without GSD it is `pixel-relative`: equal visual spacing for a native
 metre and a source pixel, explicitly not a physical calibration. A small
 source range is no longer expanded to fixed-height scene relief.
 
+`source_identity` and `gsd_source` identify reviewed, exact-RGB metadata matches
+when available. They restore published GSD only, not coordinates or terrain
+heights. Uploader-declared or genuine raster GSD takes precedence.
+
 Height tiles contain 67 x 67 little-endian float32 samples: a 64-segment grid,
 65 edge-inclusive samples and a one-sample gutter. Color tiles are small antialiased overviews with matching gutters.
 `objects.json` contains optional outline annotations. Structured tiles also
@@ -59,25 +63,39 @@ uses `grid: {x, y, heights}` with row-major native-height knots and TL-to-BR
 diagonals. Grid roofs have no plane coefficients/hinge. All roof types retain
 a native `height_range`; model complexity and source-interior support are bounded.
 
-The frontend defaults to `view=terrain` when
+`mask.display_fit`, when present, records the vector outline's maximum source-pixel
+shift and IoU against the predicted mask. Limits are one pixel and at least 0.98
+IoU. Courtyard rings are retained. The published footprint is used consistently
+for roofs, walls, bounds, picking and native-resolution terrain cutouts.
+
+Grid fits can additionally declare `architectural_fit`: a supported display
+alternative with its own coefficients, range and source-fit residuals.
+`continuous-multi-plane` alternatives use `hinges: [[dx,dy,pivot], ...]`
+(at most two) and `3 + hinges.length` coefficients. Evaluation is the base plane
+plus each hinge coefficient multiplied by `max(0, dx*x + dy*y - pivot)`.
+Normalized x/y use the fit's origin and scale. Shared tessellation splits at
+all source and display hinges; source rasters are not modified.
+
+The frontend defaults to `view=canopy` when
 `source.ground_reference.available` is true. Ground is computed from the
 original surface minus aligned metric AGL. For an AGL-only source this is a
 clearly labelled local zero plane, not inferred mountain topography. A DSM
 with an aligned AGL reference retains its ground slopes without global
-smoothing. Canopy and unsupported building relief are hidden; accepted
+smoothing. In ground-only mode, canopy and unsupported building relief are hidden; accepted
 building footprints and roofs remain, with walls grounded on the local plane
 for AGL-only inputs. Meshes and source-pixel cutouts still publish atomically.
 
 Terrain-view revisions differ from canopy/structured revisions. No canopy
 textures, crown packets or tree outlines are advertised in this mode.
 Unavailable ground evidence returns 422 for an explicit terrain API request.
-The frontend explains the missing reference and selects the existing
-structured view rather than inventing bare earth. Original inspection,
+The frontend explains the missing reference and selects the original
+surface rather than inventing bare earth. Original inspection,
 transect and export values remain separate from rendered-ground picking.
 
 The separate `canopy` view requires the same metric AGL ground reference plus
 explicit tree evidence. It returns 422 if those requirements are unavailable;
-the client does not silently replace it with the older heightfield diagnostic.
+the client explains unavailable ground separation rather than presenting an
+invented ground reference.
 Its ground/building assets match terrain view, with an additional `foliage_url`
 and `canopy_sampling_side: 48` on every tile. Bounds include canopy tops even
 when the ground itself is flat.
@@ -98,6 +116,30 @@ assumptions. Legacy version-1 packets remain readable.
 extent, so centre-owned crowns never stretch a tile-edge colour across their
 neighbouring pixels. Canopy JSON is limited to 4 MiB; optical images remain
 bounded to 258 pixels per side including gutters.
+
+With `geometry_parameters.surface_fallback`, every canopy tile must also supply:
+
+| Field / asset | Contract |
+|---|---|
+| `canopy_height_url` / `canopy-height.bin` | 67x67 little-endian float32 upper display heights with gutters; distinct from original predictions |
+| `canopy_support_url` / `canopy-support.bin` | Native-pixel uint8 mask, bounded to 4,220,000 bytes |
+| `canopy_support` | Pixel `origin`, `size`, and `encoding: uint8:0=none,128=crown,255=surface` |
+
+The mask retains original evidence categories for diagnostics and ground-image
+handling, not a verified tree-instance classification. Legacy upper-surface
+packets remain readable. Current `geometry_parameters.shell` additionally
+requires `canopy_base_url` (`canopy-base.bin`, matching float32 lower grid) and
+`canopy_shell_url` (`canopy-shell.json`).
+
+The shell JSON declares version 1, `representation: canopy-shell-footprints`,
+scene/revision/tile identity and `patches: [{polygon, holes, bounds_px}]`.
+These source-coordinate contours are topology-preserving display fits, bounded
+to one pixel. The client creates actual clipped upper/lower shell triangles,
+not a pixel-cutout curtain or overlapping crown volumes. `display_tops` and
+`trunks[].display_top_height` in the anatomy packet bind estimated branches and
+stems to this display surface; `display_bases` and `display_base_height` keep
+attachments inside the fitted canopy body. Original observation heights remain separate.
+Original rasters and the prediction-map asset URLs are unchanged.
 
 Tree-capable structured manifests additionally declare `canopy_url` and
 `crowns_url` together. `canopy.png` uses the optical tile's dimensions and

@@ -4,8 +4,12 @@ import math
 import sys
 
 import numpy as np
+from fastapi import HTTPException
 from scipy import ndimage
 from scipy.spatial import Delaunay, QhullError
+from shapely import make_valid
+from shapely.geometry import Polygon, box
+from backend.services.scene_stream import _contour_rings, _polygon_area
 
 SAMPLING_SIDE = 48
 MAX_CLUSTER_SAMPLES = SAMPLING_SIDE ** 2
@@ -173,6 +177,70 @@ class CanopyField:
     crowns: list
     unresolved: np.ndarray
     cache_bytes: int
+    upper: np.ndarray
+    lower: np.ndarray
+    patches: list
+
+
+def canopy_shell_field(source, valid, agl):
+    labels, _ = ndimage.label(valid)
+    upper = np.zeros_like(source.surface)
+    lower = np.zeros_like(source.surface)
+    patches = []
+    total_vertices = 0
+    for index, region in enumerate(ndimage.find_objects(labels), 1):
+        mask = labels[region] == index
+        padded = np.pad(mask, 1)
+        distance = ndimage.distance_transform_edt(padded)[1:-1, 1:-1]
+        interior = mask & (distance >= min(3.0, max(1.0, float(distance.max()) * 0.4)))
+        local = np.where(mask, agl[region], 0).astype(np.float32)
+        weight = ndimage.gaussian_filter(interior.astype(np.float32), 1.5)
+        filtered = ndimage.gaussian_filter(np.where(interior, local, 0), 1.5)
+        smoothed = np.divide(filtered, weight, out=local.copy(), where=weight > 1e-5)
+        nearest = ndimage.distance_transform_edt(~interior, return_distances=False, return_indices=True)
+        boundary = mask & ~interior
+        smoothed[boundary] = smoothed[tuple(nearest[:, boundary])]
+        smoothed = np.clip(smoothed, float(local[mask].min()), float(local[mask].max()))
+        upper[region][mask] = smoothed[mask]
+        spacing = getattr(source, "source", {}).get("gsd_m") or 1.0
+        thickness = np.minimum(smoothed * 0.35, distance * spacing * 1.2)
+        lower[region][mask] = upper[region][mask] - thickness[mask]
+        try:
+            rings = _contour_rings(mask, max_edges=65536)
+        except OverflowError as exc:
+            raise HTTPException(413, "Canopy outline exceeds the bounded shell extraction budget") from exc
+        rings.sort(key=lambda ring: -abs(_polygon_area(ring)))
+        if not rings:
+            continue
+        rings = [ring + (region[1].start, region[0].start) for ring in rings]
+        shape = make_valid(Polygon(rings[0], rings[1:])).simplify(1.0, preserve_topology=True)
+        shape = shape.intersection(box(0, 0, source.width - 1, source.height - 1))
+        pieces = [shape]
+        while pieces:
+            polygon = pieces.pop()
+            if polygon.geom_type in ("MultiPolygon", "GeometryCollection"):
+                pieces.extend(polygon.geoms)
+                continue
+            if polygon.geom_type != "Polygon" or polygon.area <= 1e-8:
+                continue
+            outer = np.asarray(polygon.exterior.coords)[:-1]
+            holes = [np.asarray(ring.coords)[:-1].tolist() for ring in polygon.interiors]
+            total_vertices += len(outer) + sum(map(len, holes))
+            if total_vertices > 32768 or len(patches) >= 2048:
+                raise HTTPException(413, "Canopy shell exceeds the source-boundary budget")
+            patches.append({"polygon": outer.tolist(), "holes": holes, "bounds_px": list(polygon.bounds)})
+    if valid.any():
+        nearest = ndimage.distance_transform_edt(~valid, return_distances=False, return_indices=True)
+        outside = ~valid
+        upper[outside] = upper[tuple(nearest[:, outside])]
+        lower[outside] = lower[tuple(nearest[:, outside])]
+    # Extend AGL, not absolute elevations. Borrowing a neighbour's ground height
+    # makes clipped/LOD-interpolated canopy sink into or rise far above slopes.
+    upper += source.surface
+    lower += source.surface
+    upper.setflags(write=False)
+    lower.setflags(write=False)
+    return upper, lower, patches
 
 
 def prepare_field(source):
@@ -188,9 +256,17 @@ def prepare_field(source):
         proxy = _crown_proxy(candidate, candidates, valid, agl)
         if proxy is None:
             continue
+        x0, y0, x1, y1 = proxy["bounds_px"]
+        local = np.zeros((y1 - y0 + 3, x1 - x0 + 3), bool)
         for face in proxy["triangles"]:
-            yy, xx = triangle_pixels([proxy["points"][i] for i in face], residual.shape)
-            residual[yy, xx] = False
+            points = [[proxy["points"][i][0] - x0 + 1, proxy["points"][i][1] - y0 + 1] for i in face]
+            yy, xx = triangle_pixels(points, local.shape, margin=-0.5)
+            local[yy, xx] = True
+        # Keep a one-pixel overlap at the crown boundary. A centre-only cutout
+        # would remove whole pixels covered only partly by the exact crown.
+        interior = ndimage.binary_erosion(local, structure=np.ones((3, 3), bool))
+        yy, xx = np.nonzero(interior)
+        residual[yy + y0 - 1, xx + x0 - 1] = False
         proxies.append(proxy)
     residual.setflags(write=False)
     size = residual.nbytes
@@ -202,7 +278,9 @@ def prepare_field(source):
             return sys.getsizeof(value) + sum(size_of(v) for v in value)
         return sys.getsizeof(value)
 
-    return CanopyField(proxies, residual, size + size_of(proxies))
+    upper, lower, patches = canopy_shell_field(source, valid, agl)
+    return CanopyField(proxies, residual, size + size_of(proxies) + size_of(patches) + upper.nbytes + lower.nbytes,
+                       upper, lower, patches)
 
 
 def cluster_topology(mask, bounds):

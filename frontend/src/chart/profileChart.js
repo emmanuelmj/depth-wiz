@@ -37,10 +37,9 @@ export function renderElevationProfile(transectData) {
   update('drawer-stat-agl', format(maxAgl, 'm'));
   update('drawer-title-text', `2D source profile: ${transectData.scene_name || 'Scene'}`);
   update('drawer-note', [
-    source.label,
-    source.calibrated === false ? 'Uncalibrated; no surveyed accuracy is implied.' : '',
-    !metricDistance ? 'Metric distance unavailable; no GSD has been assumed.' : '',
-    ...(source.warnings || []),
+    `Original ${source.product || 'source'} values, unaffected by display geometry.`,
+    !metricDistance ? 'Horizontal distances are pixels; GSD is unknown.' : '',
+    source.calibrated === false ? 'Estimates, not surveyed truth.' : '',
   ].filter(Boolean).join(' '));
 
   drawer.classList.add('open');
@@ -48,7 +47,7 @@ export function renderElevationProfile(transectData) {
     type: 'line',
     data: {
       datasets: [{
-        label: metric ? 'Native height (m)' : 'Relative height',
+        label: metric ? `Original ${source.product || 'surface'} height (m)` : 'Original relative height',
         data: points,
         borderColor: '#00F2FE',
         borderWidth: 2,
@@ -95,4 +94,6 @@ export function renderElevationProfile(transectData) {
 
 export function closeTransectDrawer() {
   document.getElementById('transectDrawer')?.classList.remove('open');
+  profileChart?.destroy();
+  profileChart = null;
 }

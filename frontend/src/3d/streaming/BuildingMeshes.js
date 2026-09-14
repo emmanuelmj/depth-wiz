@@ -173,6 +173,9 @@ export class BuildingMeshes {
     if (!hit) return null;
     const { source, world } = this.manifest;
     const u = hit.point.x / world.width + 0.5, v = hit.point.z / world.depth + 0.5;
+    const foundation = hit.object.geometry.getAttribute('foundationHeight');
+    const foundationHeight = foundation.getX(hit.face.a) * hit.barycoord.x +
+      foundation.getX(hit.face.b) * hit.barycoord.y + foundation.getX(hit.face.c) * hit.barycoord.z;
     return {
       point: hit.point, distance: hit.distance,
       pixel: {
@@ -181,9 +184,10 @@ export class BuildingMeshes {
       },
       uv: { x: u, y: 1 - v },
       height: hit.point.y / (world.height_scale * relief) + world.height_offset,
+      foundationHeight,
       buildingId: hit.object.geometry.userData.buildingIds[hit.faceIndex],
       buildingHeightFactor: this.heightFactor,
-      buildingRoofStyle: this.materials.crisp ? 'architectural approximation' : 'source-fitted shape',
+      buildingRoofStyle: this.materials.crisp ? 'shape-preserving architectural cleanup' : 'source-fitted shape',
       representation: 'building-mesh', estimated: true, approximate: false,
     };
   }

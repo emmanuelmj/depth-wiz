@@ -21,6 +21,12 @@ The downloaded directory is ignored by Git. See
 evaluation limitations. The release does not replace a running model or
 approve its accuracy.
 
+The original release model card predates the completed frozen AGL evaluation.
+Current measured results are recorded separately in
+[`training/evaluation/chmv2-in3-gamus30.json`](../training/evaluation/chmv2-in3-gamus30.json).
+The release assets and their checksums remain unchanged; the measured building
+errors and lack of deployment approval must not be hidden.
+
 ```
 checkpoints/chmv2-in3-best.pt             # authorized weights, not included
 checkpoints/serving/chmv2-config.json     # explicit local architecture

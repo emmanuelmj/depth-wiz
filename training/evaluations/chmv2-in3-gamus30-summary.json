@@ -1,0 +1,255 @@
+{
+  "schema_version": 1,
+  "task": "metric-height-evaluation",
+  "historical_snapshot": true,
+  "current_ui_api_summary": "training/evaluation/chmv2-in3-gamus30.json",
+  "status": "complete",
+  "promotable": false,
+  "evaluation_id": "3f00cf1eaf21082b0c285cd3689c3b103497a0f787276a0fc606a3fcbdc81443",
+  "completion": {
+    "percent": 100,
+    "scope": "Frozen metric height-evaluation deliverable only, not application readiness or model accuracy",
+    "expected_tiles": 30,
+    "scored_tiles": 30,
+    "saved_original_predictions": 30,
+    "replayed_tiles": 30,
+    "failed_tiles": 0
+  },
+  "model": {
+    "run": "CHMv2-in3",
+    "architecture": "chmv2",
+    "parameters": 337172872,
+    "epoch": 2,
+    "seg_classes": 7,
+    "segmentation_trained": true,
+    "checkpoint_sha256": "24db1faca8c3cecfb9d3eec08226ed81c4f32b9aa5b75d793fd1fc8ae1cfb93d",
+    "checkpoint_bytes": 674481952,
+    "model_config_sha256": "07d888c4c13d7be3be4ed304aef11807662a7f92ef6fc1f468c1d899563c6bdc",
+    "strict_state_dict_load": true,
+    "config_provenance": "Explicit local built-in configuration; original training configuration not embedded"
+  },
+  "dataset": {
+    "repository": "earthflow/GAMUS",
+    "revision": "a3c0e2511f06d909612406f436cf8abb4da805f5",
+    "fingerprint": "2c43a756e67b2d89475d21c7273fb27f6a7db1dd9d03f55aba370ac68a97f269",
+    "manifest_sha256": "e438a4a9385e0d874c85f44bff176d3919da5ac02a12df995de4706c9cc480f7",
+    "split": "test",
+    "seed": 26175,
+    "tiles_per_city": {"DC": 10, "NYC": 10, "PHL": 10},
+    "native_shape": [1024, 1024],
+    "total_pixels": 31457280,
+    "scored_pixels": 31457280,
+    "prepared_reference_invalid_pixels": 0,
+    "prepared_nonfinite_reference_pixels": 0,
+    "ignored_gold_label_pixels": 0,
+    "source_negative_heights_clamped_during_preparation": 1526640,
+    "preparation_policy": "Nonfinite truth invalid; negative truth already clamped to zero in the frozen references"
+  },
+  "protocol": {
+    "id": "gamus-native-metric-agl-v1",
+    "specification": "training/evaluations/chmv2-in3-gamus30-protocol.json",
+    "specification_sha256": "2cf4e898261fdea4e610e5ead44f95aedad0b5ab2ab9ec1db5fb902dc256a02d",
+    "loader": "backend.ml.load_model",
+    "predictor": "backend.ml.infer.predict_height_and_classes",
+    "predictor_inputs": ["rgb"],
+    "product": "AGL",
+    "units": "m",
+    "window": 512,
+    "stride": 256,
+    "batch_size": 2,
+    "tta": false,
+    "device": "cpu",
+    "precision": "float32",
+    "threads": 4,
+    "torch_interop_threads": 1,
+    "calibration_fitted": false,
+    "calibration_applied": false,
+    "calibration_reference_ids": [],
+    "gold_used_only_for_scoring": true,
+    "scoring_mask": "reference_valid AND finite_reference AND GOLD_CLS != 255; GOLD class 0 is valid",
+    "building_gold_id": 3,
+    "tree_gold_id": 6,
+    "accumulation": "Float64 pooled absolute, squared and signed error sums plus integer pixel counts",
+    "bias_definition": "prediction minus reference; negative bias means underestimation",
+    "native_unfused_unrendered_predictions": true
+  },
+  "metrics": {
+    "all": {
+      "pixels": 31457280,
+      "mae_m": 2.3079260921003497,
+      "rmse_m": 5.189631926132363,
+      "bias_m": -0.735887674742642,
+      "sum_absolute_error_m": 72601077.29850648,
+      "sum_squared_error_m2": 847216258.1736002,
+      "sum_signed_error_m": -23149024.63292822
+    },
+    "building": {
+      "pixels": 5115842,
+      "mae_m": 4.754674907284006,
+      "rmse_m": 9.113915888613182,
+      "bias_m": -2.8106126624259815,
+      "sum_absolute_error_m": 24324165.58702962,
+      "sum_squared_error_m2": 424939551.7841197,
+      "sum_signed_error_m": -14378650.304170659
+    },
+    "tree": {
+      "pixels": 7814166,
+      "mae_m": 4.3237103855296946,
+      "rmse_m": 6.034808500509334,
+      "bias_m": -0.9111517391005856,
+      "sum_absolute_error_m": 33786190.68845303,
+      "sum_squared_error_m2": 284583436.70558715,
+      "sum_signed_error_m": -7119890.940520667
+    }
+  },
+  "per_city": {
+    "DC": {
+      "all": {"pixels": 10485760, "mae_m": 2.4220438245580964, "rmse_m": 4.2145111341869805, "bias_m": -0.11896322890366653},
+      "building": {"pixels": 1841173, "mae_m": 2.587496017556537, "rmse_m": 3.8039677763971276, "bias_m": 0.13634069313475777},
+      "tree": {"pixels": 3658916, "mae_m": 3.9797587746613896, "rmse_m": 5.5951685076718745, "bias_m": -0.8807357331606348}
+    },
+    "NYC": {
+      "all": {"pixels": 10485760, "mae_m": 2.2081249070157822, "rmse_m": 4.608892283302293, "bias_m": -0.45079961733011614},
+      "building": {"pixels": 306650, "mae_m": 3.2581342238324504, "rmse_m": 4.303589686390983, "bias_m": 1.5869318458369328},
+      "tree": {"pixels": 3129294, "mae_m": 5.410851863412364, "rmse_m": 7.135488907641252, "bias_m": -0.8271053717060699}
+    },
+    "PHL": {
+      "all": {"pixels": 10485760, "mae_m": 2.29360954472717, "rmse_m": 6.4647386959510955, "bias_m": -1.6379001779941433},
+      "building": {"pixels": 2968019, "mae_m": 6.253676584334122, "rmse_m": 11.501428503364059, "bias_m": -5.09306367570341},
+      "tree": {"pixels": 1025956, "mae_m": 2.234444128831014, "rmse_m": 3.230815730960708, "bias_m": -1.2759777199411229}
+    }
+  },
+  "height_bands": {
+    "0-2m": {
+      "pixels": 18103803,
+      "mae_m": 0.6522855087778102,
+      "rmse_m": 2.5141866425701447,
+      "bias_m": 0.49906674718920274,
+      "sum_absolute_error_m": 11808848.350668248,
+      "sum_squared_error_m2": 114436573.24797769,
+      "sum_signed_error_m": 9035006.07496413
+    },
+    "2-10m": {
+      "pixels": 5868100,
+      "mae_m": 2.581481949862625,
+      "rmse_m": 3.9553351977440854,
+      "bias_m": -0.02421317210717451,
+      "sum_absolute_error_m": 15148394.229988871,
+      "sum_squared_error_m2": 91804526.32523237,
+      "sum_signed_error_m": -142085.31524211075
+    },
+    "10-20m": {
+      "pixels": 4187235,
+      "mae_m": 4.48692540238587,
+      "rmse_m": 6.031015054704612,
+      "bias_m": -2.095454009235313,
+      "sum_absolute_error_m": 18787811.087259196,
+      "sum_squared_error_m2": 152302895.7131472,
+      "sum_signed_error_m": -8774158.368360426
+    },
+    "20-50m": {
+      "pixels": 3134208,
+      "mae_m": 7.13892677639835,
+      "rmse_m": 10.344991012992091,
+      "bias_m": -5.994976161352697,
+      "sum_absolute_error_m": 22374881.41400192,
+      "sum_squared_error_m2": 335419301.5290765,
+      "sum_signed_error_m": -18789502.244720913
+    },
+    "50m+": {
+      "pixels": 163934,
+      "mae_m": 27.335038592288633,
+      "rmse_m": 30.57524316964792,
+      "bias_m": -27.31760818115154,
+      "sum_absolute_error_m": 4481142.216588245,
+      "sum_squared_error_m2": 153252961.3581664,
+      "sum_signed_error_m": -4478284.779568897
+    }
+  },
+  "timing": {
+    "started_at_utc": "2026-09-11T15:53:34.311551+00:00",
+    "completed_at_utc": "2026-09-11T16:12:51.697065+00:00",
+    "evaluator_wall_seconds": 1157.3855357049997,
+    "model_load_seconds": 11.46009149800011,
+    "inference_seconds": 1141.7979354280014,
+    "model_instances": 1,
+    "tiles_inferred": 30,
+    "extra_warmup_tiles": 0,
+    "tiles_reused_during_original_run": 0,
+    "replay_wall_seconds": 4.433087956998861,
+    "replay_model_load_seconds": 0.0,
+    "replay_inference_seconds": 0.0
+  },
+  "runtime": {
+    "python": "3.11.16",
+    "numpy": "2.4.6",
+    "torch": "2.14.0+cpu",
+    "transformers": "5.16.1",
+    "machine": "x86_64",
+    "platform": "Linux-6.8.0-1064-azure-x86_64-with-glibc2.31"
+  },
+  "baseline_comparison": {
+    "model": "ViT-B / vitb-v1",
+    "checkpoint_sha256": "72ee34f129b6ebb73ae539dd296173d13380bc05eb8b3930bd09551f9173d161",
+    "source": "reports/model-comparison/comparison.json",
+    "source_sha256": "051335d3f731ee80db968748c6f8c33722ec876a23555fb6d54d7223a8c13a9c",
+    "same_frozen_dataset_and_pixel_counts": true,
+    "prediction_protocols_match": false,
+    "directly_comparable": false,
+    "baseline_reinferred": false,
+    "protocol_note": "Model-specific native windows differ: CHMv2 512/256, earlier ViT-B 518/259; both CPU float32, no TTA. This is not a controlled single-factor architecture comparison.",
+    "metrics": {
+      "all": {"pixels": 31457280, "mae_m": 2.112380681214822, "rmse_m": 4.5315756106360885, "bias_m": -0.2626991533819379},
+      "building": {"pixels": 5115842, "mae_m": 3.563616116517347, "rmse_m": 6.366897176587088, "bias_m": -0.8685424274492166},
+      "tree": {"pixels": 7814166, "mae_m": 4.237797714907346, "rmse_m": 5.970535073484297, "bias_m": -0.4470533073522217}
+    },
+    "conclusion": "Separate historical observations under different prediction protocols, not a like-for-like ranking or promotion comparison. Do not relabel the baseline protocol as matching the current report."
+  },
+  "artifacts": {
+    "report": {
+      "path": "reports/current-height-evaluation/report.json",
+      "sha256": "239bf615b7e44c63e9b0680f660bffb037be0e2ffa250de4b202a096d7299159",
+      "bytes": 228281
+    },
+    "replay_report": {
+      "path": "reports/current-height-evaluation/replay-report.json",
+      "sha256": "f1b1b19d554336dd9d65e09dfd09440d1f02f757199e9ca65db57ce1a1b343c0",
+      "bytes": 228224
+    },
+    "identity": {
+      "path": "reports/current-height-evaluation/identity.json",
+      "sha256": "903c26c563384a017292c17d167031d7f2a7122cdf87f27c35a72c4247d3beb7",
+      "bytes": 50803
+    },
+    "predictions": "reports/current-height-evaluation/predictions/<tile>.npy",
+    "prediction_sidecars": "reports/current-height-evaluation/predictions/<tile>.json",
+    "run_log": "reports/current-height-evaluation.log",
+    "replay_log": "reports/current-height-evaluation-replay.log",
+    "large_artifacts_are_ignored_local_files": true
+  },
+  "evidence": {
+    "source_fingerprint": "60aba7abbf4a9d258114a130a78446ed7fd5667fc1aff3f19890b669c81942e9",
+    "evaluator_sha256": "354de0a27834ccdc5d18198fe9a9335ced18b3a5d0ffc64a2a2f9517fcdb9a3c",
+    "test_file_sha256": "e415798751925827a13eb6ff468f850f1c346d42dd89606299dcd5d96673853d",
+    "targeted_test_command": "OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 PYTHONPATH=tests reports/transformer-frontend/venv/bin/python -m unittest test_height_evaluation test_height_model_runtime -v",
+    "targeted_tests_passed": 42,
+    "real_replay_matches_all_reported_strata_and_per_tile_metrics_exactly": true,
+    "independent_numpy_pooled_reduction_matches": true,
+    "training_performed": false,
+    "weights_changed": false,
+    "servers_restarted": false,
+    "live_catalogue_written": false,
+    "serving_bundle_modified": false
+  },
+  "limitations": [
+    "This fixed official-test subset is not an unseen-city or whole-GAMUS accuracy claim.",
+    "Unknown foundation-model pretraining overlap has not been independently audited.",
+    "The local configuration loads all tensors strictly but the original training configuration was not embedded.",
+    "Prepared negative truth remains clamped to zero, matching the recorded baseline policy.",
+    "No calibration was fitted or applied and no calibration references were shared with evaluation.",
+    "Only original metric AGL is scored, not absolute DSM, terrain fusion, SRTM-calibrated or rendered heights.",
+    "PHL GOLD buildings have RMSE 11.501428503364059 m and bias -5.09306367570341 m; the >=50 m reference band has RMSE 30.57524316964792 m. Important underestimation remains.",
+    "Spatially correlated pixels do not provide independent uncertainty samples; no pixel-independence confidence interval is claimed.",
+    "Completion means the scoped measurement was executed and reproduced, not that model accuracy or deployment gates passed."
+  ]
+}

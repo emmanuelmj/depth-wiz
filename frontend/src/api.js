@@ -95,3 +95,9 @@ export function fetchTransect(sceneId, startPixel, endPixel, samples = 100, { si
 export function fetchBenchmarks({ signal } = {}) {
   return request('/api/benchmarks', { signal });
 }
+
+export async function fetchSourceRaster(sceneId, { signal } = {}) {
+  const response = await fetch(`/api/export/${encodeURIComponent(sceneId)}`, { signal });
+  if (!response.ok) throw await responseError(response);
+  return response.blob();
+}

@@ -40,6 +40,8 @@ heights and approximate footprints remain explicitly labelled.
 | `src/3d/streaming/buildingCoverage.js` | Native-pixel terrain cutouts matching replacement footprints and courtyard holes |
 | `src/3d/streaming/TreeCrowns.js` | Source-bound estimated treetop markers, distinct from verified tree inventory |
 | `src/3d/streaming/CanopyMeshes.js` | Indexed crown/cluster envelopes and estimated tree anatomy, with matching ray picking |
+| `src/3d/streaming/CanopySurface.js` | Separate upper surface for canopy outside complete crown interiors |
+| `src/3d/streaming/sourceMask.js` | Exact native-pixel support categories and matching picking |
 | `src/3d/streaming/canopyGeometry.js` | Closed source-supported crown profiles, connected anatomy and manifold cluster boundaries |
 | `src/3d/streaming/buildingBatches.js` | Material-bounded indexed batches within the combined tile allocation budget |
 | `src/3d/streaming/picking.js` | DDA traversal of displaced triangles |
@@ -96,6 +98,11 @@ amplifies a small metric prediction into a fixed-height mountain. Unitless
 inputs retain an explicitly relative display convention. Optical-only uploads
 can declare the actual input image GSD; resized web imagery must not borrow the
 sensor's original advertised resolution.
+
+An exact RGB match in the reviewed source catalogue can restore a published
+dataset resolution. No match is inferred from a filename, city name, resized
+image or a similar-looking roof. Original height values and geographic
+coordinates are not inferred or changed by this metadata lookup.
 
 A height tile has 64 intervals, 65 edge-inclusive interior samples and one
 gutter sample on each edge: 67 x 67 little-endian float32 values. Its texture
@@ -155,63 +162,76 @@ driver overhead or total GPU memory.
 
 ## Unique image contents
 
-The normal view is **Ground + building meshes (no canopy)**. It requires an
+The normal view is **Ground + buildings + canopy**. Ground separation requires an
 aligned metric AGL reference: displayed ground is the original surface minus
 AGL, not a blurred or rescaled copy of the entire DSM. Real terrain grades
 remain unchanged where a ground reference exists. An AGL-only image has no
 mountain elevation information, so its local zero plane is explicitly
 labelled rather than presented as recovered topography.
 
-Only supported building meshes remain above that surface. Unsupported object
+In ground-only view, only supported building meshes remain above that surface. Unsupported object
 relief and canopy do not form false ground bumps, and AGL-scene walls meet
 the local plane. In that explicitly labelled AGL ground view, zero is the
 display foundation, so a supported roof does not require unrelated ground
-pixels to infer an absolute foundation. The older structured diagnostic
-retains its observed-ground requirement. The source rasters are untouched. Ground picking explicitly
+pixels to infer an absolute foundation. Structured AGL-only diagnostics now use
+the same local foundations, rather than rejecting supported meshes because
+an absolute foundation is unavailable. Source rasters are untouched. Ground picking explicitly
 distinguishes its displayed height from the original canopy/object height
 returned by inspection. If ground evidence is unavailable, the UI states that
-and selects the older structured view.
+and selects the original source surface, without inventing ground.
 
-**Ground + buildings + tree canopy** (`view=canopy`) is the normal optional tree
+**Ground + buildings + tree canopy** (`view=canopy`) is the normal tree
 view. Ground heights and supported buildings are identical to ground-only view.
-Tree pixels no longer deform that ground. Version-2 `foliage.json` describes
-source-supported crown envelopes and explicitly unresolved canopy clusters.
-Upper vertices retain original source pixels/heights. The client builds closed
-indexed meshes instead of crossed cards. There are at most 512 candidate crowns,
-2,304 cluster samples and 27,392 total source observations in a tile. Large
-supported crowns use 24 source-sampled directions; tiny footprints retain
-the valid 12-direction representation rather than degenerate triangles.
-Connected AGL height bands stop a crown from extending through a low canopy
-valley into a taller neighbouring tree. Original height/mask arrays are unchanged.
+Tree pixels no longer deform that ground. The current canopy representation is
+one closed shell per source-bounded canopy region, clipped to the visible tile
+cover. It does not stack individual crown skins on another upper surface.
+Topology-preserving outlines use a one-source-pixel simplification tolerance.
+Interior-supported display heights avoid turning uncertain boundary pixels
+into vertical drops to ground. Estimated underside thickness tapers with
+distance from the boundary and uses real GSD when available. These are explicit
+display fits; original height and mask arrays remain unchanged.
 
 Only confident explicit tree pixels supply foliage. Stems are estimated cylinders
-at supported crown candidates, using a 0.35-source-pixel radius and 80% AGL height.
-Estimated branches enter the corresponding crown envelope. Crown/underside shapes
+at supported crown candidates, using a 0.35-source-pixel radius and terminating
+inside the fitted canopy body.
+Estimated branches enter the fitted canopy body. Crown/underside shapes
 are display priors, not recovered anatomy. Unseeded canopy never invents stems.
 Peaks use aligned AGL when available, so a hillside is not mistaken for a treetop.
-Complete crowns belong to their centre's tile at each LOD, including cross-border
-geometry. `canopy_bounds_px` and native height bounds cover the complete envelope.
+Candidate anatomy belongs to its centre's tile at each LOD, including cross-border
+geometry. `canopy_bounds_px` and native height bounds cover the complete anatomy.
 The source-pixel radius limit is 32; terrain's old half-pixel margin is insufficient.
 Clusters touching at only one vertex use separate boundary fans, avoiding
 non-manifold vertical seams without moving source observations.
 Ground, building cutouts and foliage publish atomically and share the tile budget;
 eviction disposes index/attribute buffers, custom colours, geometry and materials.
-The backend canopy cache is bounded to two scenes and 96 MiB, admitting the
-supported four-megapixel scene instead of recomputing it for every tile request.
-The optical ground image still contains the original photographed trees and shadows.
-Canopy optical textures include the complete cross-tile crown bounds. Nadir
-imagery is projected onto upward-facing crown surfaces, not stretched down
-vertical crown sides. Unresolved canopy volumes are shown only in height,
-slope and wireframe diagnostics, not as opaque or translucent optical sheets.
-The source prediction map retains their original height values.
+The backend canopy cache is bounded to two scenes and 128 MiB, accounting for
+the original and derived upper/lower arrays plus bounded vector outlines.
+In the image layer, ground beneath accepted canopy uses an explicitly neutral
+fill by default, avoiding a second copy of the canopy photograph on the ground.
+The rendering option can restore the original image. Hidden ground appearance
+is not reconstructed.
+Nadir imagery is projected onto upward-facing shell surfaces, not stretched
+across estimated undersides. The client triangulates common upper/lower geometry
+against the vector footprint, preserving holes and welding real outer edges.
+Internal tile cuts remain open to the matching neighbour instead of creating
+walls. Both upper and lower grids use edge stitching; their source arrays remain
+separate from stitched display copies. Canopy picking uses the actual shell
+triangles, including undersides. Ground, canopy and building assets publish
+together, while the source map retains original predictions.
 
-Optical/geometry wall shading uses a three-source-pixel boundary tangent to
-remove bright/dark striping along raster staircases. Long real corners stay
-sharp. Roof/footprint positions and cutouts are unchanged; numerical slope
-and display-height modes still use the actual rendered triangles.
+Building footprints are fitted as bounded vectors before roofs, walls and
+cutouts are constructed. A fit must stay within one source pixel and retain
+at least 0.98 IoU with the source mask; original courtyard rings remain.
+Unsupported simplification uses the existing exact partition path. One footprint
+drives all three surfaces, preventing unmatched roof/wall boundaries.
+Architectural roof alternatives can be planes, ridges or continuous multi-plane
+fits, accepted against held-out source-interior observations. Both source-fitted
+and architectural ridges participate in tessellation, so eaves match the selected
+roof shape. This is not calibration. Building display defaults to native 1x;
+the reversible factor remains available and is retained in the scene URL.
 
-Without a valid ground reference, separate canopy view fails explicitly rather than
-substituting a mounded heightfield. **Heightfield reconstruction (diagnostic)** is
+Without a valid ground reference, the canopy API rejects the request and the UI
+explicitly selects the original source surface. **Heightfield reconstruction (diagnostic)** is
 the retained `structured` view. This rendering change is not a claim of improved
 road/tree detection. The height transformer and selected semantic provider remain
 separately identified.
@@ -275,15 +295,16 @@ Ground sampling and point inspection consider the actual replacement meshes.
 Click results distinguish a rendered building-mesh height from the original
 source-raster measurement. Both remain estimates when the input is estimated.
 
-The building-only display factor defaults to 2x above each building's fitted
+The building-only display factor defaults to 1x above each building's fitted
 foundation, not around world zero. Terrain, canopy and original AGL stay
 unchanged. Bounds, picking, ground-following roof hits and the display-height
 palette follow the transformed geometry. The source prediction map and exports
 do not use that factor.
 
-The optional architectural-roof display, enabled by default, replaces a grid
-roof's soft undulations with a bounded plane fitted to its supported grid
-controls. Existing plane/ridge roofs retain their shape. A plane that would
+The optional architectural-roof display, enabled by default, uses supported
+plane, ridge or continuous multi-plane alternatives fitted to source-interior
+observations. Near-planar grid cleanup remains bounded when no such alternative
+is supplied. Existing plane/ridge roofs retain their shape. A fit that would
 cross the foundation is not substituted. This is explicitly a visual
 approximation, reversible in the UI, not a new height prediction or calibration.
 

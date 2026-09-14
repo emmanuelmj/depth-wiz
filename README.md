@@ -4,8 +4,13 @@
 
 Implementation status, remaining priorities, reproducible model setup and
 evaluation requirements: [Antigravity handoff](ANTIGRAVITY_HANDOFF.md).
-The current model's metric AGL evaluation remains outstanding; older baseline
-metrics and small semantic diagnostics must not be presented as its accuracy.
+Current system and data-flow diagrams: [Architecture](ARCHITECTURE.md).
+The current CHMv2-in3 checkpoint now has a frozen 30-tile GAMUS AGL evaluation:
+**2.308 m MAE / 5.190 m RMSE**, with **9.114 m building RMSE**. These are not
+absolute DSM accuracy or deployment approval. The earlier ViT-B scores are
+separate historical results, not this model's accuracy.
+See [completion status and remaining gates](COMPLETION_STATUS.md) and the
+[content-bound evaluation summary](training/evaluation/chmv2-in3-gamus30.json).
 
 ---
 
@@ -68,7 +73,7 @@ npm run dev
   WebGL2 path remains available for compatibility and comparison.
 - Scene loading starts with a small raster overview, then progressively requests visible
   height/color tiles. It does not download every full-resolution scene texture at startup.
-- The default view is **building meshes plus ground terrain**, not a raised heightfield with
+- The default view is **ground, building meshes and separate canopy**, not a raised heightfield with
   object annotations. Supported footprints become actual fitted roof and wall meshes. Their old
   height relief is replaced with estimated ground, and both assets become visible atomically.
   Roof planes, courtyard holes and image-aligned placement are preserved. Unsupported regions
@@ -181,12 +186,16 @@ between tiles or create walls along internal tile cuts. Optical roof UVs use the
 as the footprint. Walls are neutrally shaded rather than stretching roof imagery into invented
 facades. Optional object outlines remain annotations, not another solid representation.
 
-The optional **Ground + buildings + tree canopy** view draws source-bound foliage
+The **Ground + buildings + tree canopy** view draws source-bound foliage
 above the same ground reference instead of raising terrain into tree-shaped mounds.
 Only confident tree pixels contribute foliage; estimated stems use supported crown
 candidates, not randomly placed objects. Leaf clumps, crown thickness and stem
 diameters are display assumptions, not recovered tree anatomy. The older continuous
-canopy heightfield remains an explicitly named diagnostic.
+canopy heightfield remains an explicitly named diagnostic. Current reconstruction
+uses closed, source-bounded canopy shells with tapered estimated undersides,
+not overlapping crown skins or open cutout curtains. Stems and branches remain
+limited to supported candidates and attach within the fitted canopy body.
+Source predictions are unchanged.
 
 Semantic reconstruction is distinct from the raw diagnostic height view and requires a verified
 local semantic model or source-aligned cached masks. Estimates are not surveyed building models
@@ -200,10 +209,11 @@ Shading layers do not evaluate every visualization mode at once. Shadows are opt
 static scenes stop submitting renders. Ground/display height is labelled separately from
 the original source values used for inspection and export.
 
-Building display height defaults to **2x above the fitted foundation**, with a
-separate control from overall relief. Architectural roof planes reduce the
-soft grid-roof appearance; this reversible display approximation does not alter
-the model's metres, source map, terrain or tree heights.
+Building display height defaults to **1x above the fitted foundation**, with a
+separate control from overall relief. Shape-preserving architectural cleanup
+only flattens near-planar noise within a bounded source-deviation tolerance.
+Supported ridges, valleys and roof wings remain; this reversible display
+approximation does not alter model metres, source maps, terrain or tree heights.
 
 **Source prediction map (2D)** reads the original float32 predictions separately
 from 3D geometry. Ground filtering and object replacement do not zero its
@@ -213,6 +223,19 @@ exaggeration; optical-only uploads can supply their known GSD. Real broad
 terrain still comes from an aligned terrain reference, not from treating AGL
 tree/building heights as hills.
 
+Reviewed RGB identities can restore published dataset resolution when an input
+has lost its metadata. `backend/static/source_catalogue.json` contains only
+explicitly verified pixel hashes and provenance, not filename guesses or height
+references. The verified NYC_00918 image uses the GAMUS paper's published
+0.33 m resolution. Resized, altered and unrecognized images remain unknown.
+
+Scene selection, model identity and display state are visible in the workspace.
+Inspection distinguishes displayed geometry from original AGL/surface values.
+Analysis can download the original raster or plot a cross-section between two
+chosen pixels on the source map. Recorded metrics are selected by report/model,
+not ranked across different reference selections. UI and navigation listeners
+are released when the viewer is disposed.
+
 Use the performance display/profile action for device measurements. Headless runs on
 SwiftShader measure software rendering, not an RTX GPU, and are not an FPS guarantee.
 
@@ -221,6 +244,7 @@ cd frontend
 npm test
 npm run test:browser  # requires the Vite server on :5180 and Playwright Chromium
 npm run test:live     # actual app + backend, source/structured comparison and persisted telemetry
+npm run test:workflow # actual source-map, inspection, profile, export and navigation workflow
 ```
 
 Browser regressions use generated fixtures through intercepted local routes, not remote

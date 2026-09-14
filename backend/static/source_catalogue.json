@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "images": [
+    {
+      "id": "GAMUS-NYC_00918",
+      "dataset": "earthflow/GAMUS",
+      "revision": "a3c0e2511f06d909612406f436cf8abb4da805f5",
+      "path": "images/test/NYC_00918_IMG.h5",
+      "rgb_sha256": "2a82dcde00c06fba75a12bc79211f49c5075dc932ca0dc51717d05a500be1352",
+      "width": 1024,
+      "height": 1024,
+      "gsd_m": 0.33,
+      "gsd_source": "dataset-published resolution; exact decoded RGB match",
+      "reference": "https://arxiv.org/html/2305.14914",
+      "license": "CC-BY-4.0"
+    },
+    {
+      "id": "USGS-NAIP-Portland-20220711",
+      "dataset": "USGS/USDA NAIP",
+      "path": "m_4512227_se_10_030_20220711",
+      "rgb_sha256": "2c7e0e57f45da330e8bdc17f1246e53f06ffa3e110875524c331b96ef137030d",
+      "width": 1280,
+      "height": 1280,
+      "gsd_m": 0.3,
+      "gsd_source": "reviewed NAIP export grid; exact decoded RGB match",
+      "reference": "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer",
+      "export_extent": [529093.3565305617, 5040983.674668036, 529477.3565305617, 5041367.674668036],
+      "export_crs": "EPSG:32610",
+      "export_png_sha256": "69096a82dd06bb7a9c1af0bbf04375b80deddaa3a8b31b3d1357e1efc343cb14",
+      "license": "USGS/USDA public-domain orthoimagery"
+    }
+  ]
+}

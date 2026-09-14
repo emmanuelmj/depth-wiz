@@ -1,5 +1,10 @@
 # System Architecture
 
+> Historical design notes. For the current implemented pipeline and Mermaid
+> diagrams, read [DepthWizard architecture](../ARCHITECTURE.md). The affine-depth,
+> separate prediction-job, preset-timing and coordinate assumptions below do not
+> describe the current CHMv2 and streamed-scene implementation.
+
 ## Pipeline
 ```
 Satellite Image -> Height Processing -> SQLite + File Storage -> Tiled WebGPU Viewport

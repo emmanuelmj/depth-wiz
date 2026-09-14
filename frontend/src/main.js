@@ -3,12 +3,12 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import {
   initTerrain, updateTerrainScene, updateTerrain, getTerrainState, getTerrainStats,
   getTerrainBounds, setDisplacementMultiplier, setBuildingDisplay, setTerrainQuality, setFootprintsVisible,
-  setTerrainShadows, cancelTerrainLoad, disposeTerrain,
+  setTerrainShadows, setCanopyGroundMuted, cancelTerrainLoad, disposeTerrain,
   getBuildingBounds, getCrownCandidates, getTerrainHeight, pickTerrainRay,
 } from './3d/terrain.js';
 import { configureFlight, toggleFlight, updateFlightLoop, getIsFlying, getFlightNeedsFrame } from './3d/cameraFlight.js';
 import {
-  initStreetNavigator, enableStreetMode, disableStreetMode, updateStreetNavigator,
+  initStreetNavigator, disposeStreetNavigator, enableStreetMode, disableStreetMode, updateStreetNavigator,
   getIsStreetMode, getStreetNeedsFrame, getStreetTelemetry,
 } from './3d/streetNavigator.js';
 import { pickTerrainPixel, setupTerrainPicking } from './3d/picking.js';
@@ -16,7 +16,7 @@ import { setupLayerControls } from './hud/layers.js';
 import { setupWorkspacePanel } from './hud/workspacePanel.js';
 import { describeInspection, showInspectorBadge, showInspectorError, hideInspectorBadge } from './hud/inspector.js';
 import { renderElevationProfile, closeTransectDrawer } from './chart/profileChart.js';
-import { fetchSceneDetails, inspectPoint, fetchTransect, fetchBenchmarks, uploadTile } from './api.js';
+import { fetchScenes, fetchSceneDetails, inspectPoint, fetchTransect, fetchBenchmarks, fetchSourceRaster, uploadTile } from './api.js';
 import { FrameMetrics, TimestampSampler, RenderTelemetry, diagnosticMessage } from './telemetry.js';
 
 const query = new URLSearchParams(location.search);
@@ -28,7 +28,7 @@ const dprOverride = query.has('dpr') && Number.isFinite(requestedDpr) && request
 let pixelRatio = dprOverride ?? Math.min(window.devicePixelRatio || 1, qualityCaps[quality]);
 let continuous = query.get('continuous') === '1';
 let representation = ['surface', 'structured', 'terrain', 'canopy'].includes(query.get('view')) ? query.get('view') :
-  query.get('layer') === 'prediction' ? 'surface' : query.get('layer') === 'canopy' ? 'canopy' : 'terrain';
+  query.get('layer') === 'prediction' ? 'surface' : 'canopy';
 let viewNotice = '';
 let scene, camera, renderer, controls, telemetry, timestampSampler, resizeObserver, workspacePanel;
 let backend = 'initializing';
@@ -45,7 +45,7 @@ let activeSceneData = null;
 let requestedSceneId = query.get('scene') || 'dc-03-26';
 let source = null;
 let loadGeneration = 0;
-let sceneAbort, inspectAbort, transectAbort, uploadAbort;
+let sceneAbort, inspectAbort, transectAbort, uploadAbort, catalogueAbort, exportAbort, benchmarkAbort;
 let raf = 0;
 let rendering = false;
 let dirty = true;
@@ -54,16 +54,24 @@ let lastFrameAt = null;
 let activity = 'loading';
 let layer = ['optical', 'shaded', 'heatmap', 'slope', 'wireframe', 'canopy', 'prediction'].includes(query.get('layer')) ? query.get('layer') : 'optical';
 let relief = 1;
-let buildingHeightFactor = 2;
+const requestedBuildingFactor = Number(query.get('buildings'));
+let buildingHeightFactor = query.has('buildings') && Number.isFinite(requestedBuildingFactor)
+  ? THREE.MathUtils.clamp(requestedBuildingFactor, 0.5, 3) : 1;
 let crispBuildings = true;
 let predictionCamera = null;
+let transectSelection = null;
+let transectPoints = [];
 let footprints = query.get('boundaries') === '1';
 let shadows = false;
+let muteCanopyGround = true;
 let setLayer;
 let profileRun = null;
 let diagnosticTimer;
 const metrics = new FrameMetrics();
 const drawingSize = new THREE.Vector2();
+const uiEvents = new AbortController();
+const on = (target, event, listener, options = {}) =>
+  target.addEventListener(event, listener, { ...options, signal: uiEvents.signal });
 const element = (id) => document.getElementById(id);
 const finite = (value) => typeof value === 'number' && Number.isFinite(value);
 const text = (id, value) => { if (element(id)) element(id).textContent = value; };
@@ -153,7 +161,7 @@ async function init() {
   camera = new THREE.PerspectiveCamera(45, 1, 0.05, 2000);
   renderer = new THREE.WebGPURenderer({
     canvas,
-    antialias: false,
+    antialias: query.get('aa') !== '0' && quality !== 'low',
     powerPreference: 'high-performance',
     trackTimestamp: true,
     forceWebGL: query.get('backend') === 'webgl',
@@ -193,18 +201,23 @@ async function init() {
   setLayer = setupLayerControls((mode) => {
     const wasPrediction = layer === 'prediction';
     layer = mode;
+    if (mode !== 'prediction') clearTransectSelection();
     if (ready && wasPrediction !== (mode === 'prediction')) updatePredictionCamera();
     updateGeometryControls();
     element('tree-legend').hidden = mode !== 'canopy';
     updateLayerInfo();
+    updateSceneAddress();
     invalidate();
-  });
+  }, { signal: uiEvents.signal });
   setupUIEvents();
-  setupTerrainPicking(canvas, handleViewportClick);
+  setupTerrainPicking(canvas, handleViewportClick, { signal: uiEvents.signal });
   resizeObserver = new ResizeObserver(applyResolution);
   resizeObserver.observe(canvas.parentElement);
-  window.addEventListener('resize', applyResolution);
-  document.addEventListener('visibilitychange', onVisibilityChange);
+  on(window, 'resize', applyResolution);
+  on(document, 'visibilitychange', onVisibilityChange);
+  on(window, 'keydown', (event) => {
+    if (event.key === 'Escape' && transectSelection) clearTransectSelection();
+  });
 
   timestampSampler = new TimestampSampler(renderer, (sample) => {
     if (sample.type !== 'render') return;
@@ -246,7 +259,7 @@ function applyResolution() {
   if (drawingSize.x !== width || drawingSize.y !== height) renderer.setSize(width, height, false);
   camera.aspect = width / height;
   camera.updateProjectionMatrix();
-  text('resolution-detail', `${canvas.width} × ${canvas.height} · DPR ${pixelRatio.toFixed(2)}${dprOverride !== null ? ' (query override)' : ''}`);
+  text('resolution-detail', `${canvas.width} × ${canvas.height} / DPR ${pixelRatio.toFixed(2)} / MSAA ${renderer.samples || 'off'}${dprOverride !== null ? ' (DPR override)' : ''}`);
   invalidate();
 }
 
@@ -258,7 +271,19 @@ function setQuality(value) {
   if (element('quality-select')) element('quality-select').value = quality;
   setTerrainQuality(quality);
   applyResolution();
+  updateSceneAddress();
   telemetry?.record('event', { event: 'quality', quality, dpr: pixelRatio });
+}
+
+function updateSceneAddress() {
+  if (!activeSceneData) return;
+  const url = new URL(location.href);
+  url.searchParams.set('scene', activeSceneData.id);
+  url.searchParams.set('view', representation);
+  url.searchParams.set('layer', layer);
+  url.searchParams.set('quality', quality);
+  url.searchParams.set('buildings', buildingHeightFactor);
+  history.replaceState(history.state, '', url);
 }
 
 function resetCamera() {
@@ -342,7 +367,7 @@ function focusTree() {
     return null;
   }
   stopNavigation();
-  setLayer('canopy');
+  if (representation !== 'canopy') setLayer('canopy');
   const spacing = source.reconstruction.trees.parameters.minimum_spacing_px;
   let span = Math.max(6, Math.min(16, spacing * 600 / (source.width - 1)));
   if (representation === 'canopy' && crown.bounds) {
@@ -352,7 +377,7 @@ function focusTree() {
     const x = (bounds.minX + bounds.maxX) / 2, y = (bounds.minY + bounds.maxY) / 2, z = (bounds.minZ + bounds.maxZ) / 2;
     controls.minDistance = Math.max(0.02, span * 0.15);
     controls.target.set(x, y, z);
-    camera.position.set(x + span * 0.85, y + span * 0.4, z + span * 1.1);
+    camera.position.set(x + span * 1.1, bounds.maxY + span * 0.7, z + span * 1.4);
   } else if (representation === 'canopy') {
     const ground = getTerrainHeight(crown.x, crown.z);
     if (!finite(ground)) {
@@ -391,6 +416,7 @@ async function loadScene(sceneOrId, { preserveUpload = false } = {}) {
   sceneAbort?.abort();
   inspectAbort?.abort();
   transectAbort?.abort();
+  exportAbort?.abort();
   sceneAbort = new AbortController();
   const abort = sceneAbort;
   cancelProfile('Scene changed');
@@ -407,6 +433,7 @@ async function loadScene(sceneOrId, { preserveUpload = false } = {}) {
   clearError();
   hideInspectorBadge();
   closeTransectDrawer();
+  clearTransectSelection();
   resetSceneUI(`Loading ${id}…`);
   setLoader(true, representation === 'canopy' ? 'Loading ground, building meshes and separate tree canopy...' :
     representation === 'terrain' ? 'Loading ground reference and supported building meshes...' :
@@ -430,17 +457,15 @@ async function loadScene(sceneOrId, { preserveUpload = false } = {}) {
   setBuildingDisplay(buildingHeightFactor, crispBuildings);
   setFootprintsVisible(footprints);
   setTerrainShadows(shadows);
+  setCanopyGroundMuted(muteCanopyGround);
   setLayer(layer);
   invalidate();
   try {
     const data = typeof sceneOrId === 'string' ? await fetchSceneDetails(id, { signal: abort.signal }) : sceneOrId;
     if (generation !== loadGeneration || abort.signal.aborted) return null;
-    if (representation === 'canopy' && data.source?.ground_reference?.available !== true) {
-      throw new Error('Separate tree canopy needs an aligned metric AGL ground reference. Use the original surface diagnostic for this source.');
-    }
-    if (representation === 'terrain' && data.source?.ground_reference?.available !== true) {
-      viewNotice = 'Ground reference unavailable for this source. Showing the heightfield diagnostic instead; no bare terrain was invented.';
-      representation = 'structured';
+    if (['canopy', 'terrain'].includes(representation) && data.source?.ground_reference?.available !== true) {
+      viewNotice = 'No aligned metric AGL reference. Showing the original source surface; ground and canopy separation are unavailable.';
+      representation = 'surface';
       element('representation-select').value = representation;
     }
     const sceneData = { ...data, id, view: representation };
@@ -450,6 +475,7 @@ async function loadScene(sceneOrId, { preserveUpload = false } = {}) {
     source = manifest.source;
     sceneStatus = 'ready';
     updateSceneUI(manifest);
+    updateSceneAddress();
     resetCamera();
     telemetry?.record('event', {
       event: 'scene-ready',
@@ -481,6 +507,7 @@ function resetSceneUI(name) {
   text('active-scene-name', name);
   element('active-scene-name').title = name;
   text('active-scene-sub', 'No active scene measurements');
+  text('source-model-summary', '');
   text('hud-coord', 'Unavailable');
   text('hud-elev', 'Unavailable');
   text('hud-agl', 'Unavailable');
@@ -494,6 +521,8 @@ function resetSceneUI(name) {
   text('tree-evidence', '');
   text('height-scale-status', '');
   text('scene-scale-summary', '');
+  text('canopy-coverage-summary', '');
+  text('export-source-status', '');
   text('surface-data-legend', '');
   element('surface-data-legend').hidden = true;
   element('layer-canopy').disabled = true;
@@ -543,25 +572,34 @@ function updateLayerInfo() {
 function updateGeometryControls(stats = getTerrainStats()) {
   const blocked = layer === 'prediction' || Boolean(profileRun);
   for (const id of ['btn-mode-street', 'btn-drone-flight', 'relief-slider', 'building-height-slider',
-    'building-crisp-toggle', 'shadows-toggle', 'footprints-toggle']) {
+    'building-crisp-toggle', 'shadows-toggle', 'footprints-toggle', 'ground-imagery-toggle']) {
     element(id).disabled = blocked;
   }
   element('btn-focus-building').disabled = blocked || !stats.meshedBuildings;
-  element('btn-focus-tree').disabled = blocked || !(representation === 'canopy' ? stats.crownMeshes : stats.crownCandidates);
+  element('btn-focus-tree').disabled = blocked || !(representation === 'canopy' ? stats.estimatedStems : stats.crownCandidates);
   element('building-height-slider').disabled = blocked || !stats.meshedBuildings;
   element('building-crisp-toggle').disabled = blocked || !stats.meshedBuildings;
+  element('ground-imagery-toggle').disabled = blocked || representation !== 'canopy';
+  element('btn-export-source').disabled = !ready || Boolean(exportAbort);
 }
 
 function updateSceneUI(manifest) {
   text('active-scene-name', activeSceneData.name || activeSceneData.id);
   element('active-scene-name').title = activeSceneData.name || activeSceneData.id;
-  text('active-scene-sub', `${source.product || 'Source'} / ${nativeValue(manifest.height_range?.[0])} to ${nativeValue(manifest.height_range?.[1])}`);
-  text('hud-elev-label', source.units === 'm' ? 'Height' : 'Relative');
+  const original = manifest.prediction ?? { product: source.product, height_range: manifest.height_range };
+  text('active-scene-sub', `${original.product || 'Source'} / ${nativeValue(original.height_range?.[0])} to ${nativeValue(original.height_range?.[1])}`);
+  const modelRun = source.provenance?.model?.run ?? activeSceneData.model?.run;
+  text('source-model-summary', modelRun ? `Source model: ${modelRun}` : 'Source model not recorded');
+  element('saved-scene-select').value = activeSceneData.id;
+  text('hud-elev-label', source.ground_reference?.kind === 'local-plane' ? 'Source AGL' :
+    source.product === 'DSM' ? 'Source elevation' : 'Source height');
   const reconstruction = source.reconstruction;
   element('layer-prediction').disabled = !manifest.prediction;
   text('height-scale-status', manifest.world.height_scale_label || 'Source-defined display scale.');
   const scaleMode = manifest.world.height_scale_mode;
-  text('scene-scale-summary', scaleMode === 'metric' ? `${source.gsd_m} m / pixel` :
+  text('scene-scale-summary', scaleMode === 'metric'
+    ? `${source.gsd_m} m / pixel${source.source_identity && source.gsd_source === source.source_identity.gsd_source
+      ? ' / matched source' : ''}` :
     scaleMode === 'pixel-relative' ? 'GSD unknown / pixel-relative spacing' : 'Relative display scale');
   element('scene-scale-summary').classList.toggle('warning-text', scaleMode !== 'metric');
   const groundView = representation === 'terrain';
@@ -602,6 +640,12 @@ function updateSceneUI(manifest) {
     : 'Original numeric height data. No semantic shaping is applied.');
   const trees = reconstruction?.trees;
   const treesAvailable = trees?.status === 'available';
+  const canopyCoverage = trees?.geometry_counts;
+  text('canopy-coverage-summary', canopyView && canopyCoverage?.surface_supported_pixels !== undefined
+    ? `${trees.counts.tree_pixels.toLocaleString()} source tree pixels. ` +
+      `${canopyCoverage.canopy_regions ?? 'Source-bound'} canopy regions with estimated undersides; ` +
+      `${canopyCoverage.supported_crown_candidates ?? canopyCoverage.estimated_crown_envelopes} supported crown candidates, not a verified tree inventory.`
+    : '');
   element('layer-canopy').disabled = !treesAvailable;
   if (!treesAvailable && layer === 'canopy') setLayer('optical');
   element('tree-legend').hidden = layer !== 'canopy' || !treesAvailable;
@@ -657,7 +701,27 @@ function updateSceneUI(manifest) {
 async function handleViewportClick(event) {
   if (!ready || getIsFlying() || getIsStreetMode() || profileRun) return;
   const hit = pickTerrainPixel(event, camera, renderer.domElement);
-  if (!hit) return;
+  if (!hit) {
+    if (transectSelection) text('transect-pick-status', 'Select a point inside the source image.');
+    return;
+  }
+  if (transectSelection) {
+    transectSelection.push(hit.pixel);
+    transectPoints.push(hit.point.clone());
+    updateTransectOverlay();
+    if (transectSelection.length === 1) {
+      text('transect-pick-status', `Start: pixel ${hit.pixel.x}, ${hit.pixel.y}. Select the end point.`);
+    } else {
+      const [start, end] = transectSelection;
+      transectSelection = null;
+      element('three-canvas').style.cursor = '';
+      text('btn-sample-transect', 'Draw cross-section');
+      text('transect-pick-status', `Source profile: (${start.x}, ${start.y}) to (${end.x}, ${end.y}).`);
+      void requestTransect(start, end);
+    }
+    invalidate();
+    return;
+  }
   const generation = loadGeneration;
   inspectAbort?.abort();
   inspectAbort = new AbortController();
@@ -700,96 +764,206 @@ function updateFlightUI(flying) {
 
 function setupUIEvents() {
   element('representation-select').value = representation;
-  element('representation-select').addEventListener('change', (event) => {
+  on(element('representation-select'), 'change', (event) => {
     representation = event.target.value;
     void loadScene(requestedSceneId).catch(() => {});
   });
   element('quality-select').value = quality;
+  element('building-height-slider').value = buildingHeightFactor;
+  text('building-height-val', `${buildingHeightFactor.toFixed(1)}x`);
   element('footprints-toggle').checked = footprints;
-  element('quality-select').addEventListener('change', (event) => setQuality(event.target.value));
+  on(element('quality-select'), 'change', (event) => setQuality(event.target.value));
   element('continuous-render').checked = continuous;
-  element('continuous-render').addEventListener('change', (event) => {
+  on(element('continuous-render'), 'change', (event) => {
     continuous = event.target.checked;
     invalidate();
   });
-  element('footprints-toggle').addEventListener('change', (event) => {
+  on(element('footprints-toggle'), 'change', (event) => {
     footprints = event.target.checked;
     setFootprintsVisible(footprints);
     invalidate();
   });
-  element('shadows-toggle').addEventListener('change', (event) => {
+  on(element('shadows-toggle'), 'change', (event) => {
     shadows = event.target.checked;
     setTerrainShadows(shadows);
     invalidate();
   });
-  element('relief-slider').addEventListener('input', (event) => {
+  on(element('ground-imagery-toggle'), 'change', (event) => {
+    muteCanopyGround = event.target.checked;
+    setCanopyGroundMuted(muteCanopyGround);
+  });
+  on(element('relief-slider'), 'input', (event) => {
     relief = Number(event.target.value);
     text('relief-val', `${relief.toFixed(1)}x`);
     setDisplacementMultiplier(relief);
     invalidate();
   });
-  element('building-height-slider').addEventListener('input', (event) => {
+  on(element('building-height-slider'), 'input', (event) => {
     buildingHeightFactor = Number(event.target.value);
     text('building-height-val', `${buildingHeightFactor.toFixed(1)}x`);
     setBuildingDisplay(buildingHeightFactor, crispBuildings);
     updateLayerInfo();
+    updateSceneAddress();
     invalidate();
   });
-  element('building-crisp-toggle').addEventListener('change', (event) => {
+  on(element('building-crisp-toggle'), 'change', (event) => {
     crispBuildings = event.target.checked;
     setBuildingDisplay(buildingHeightFactor, crispBuildings);
     invalidate();
   });
-  element('btn-mode-orbit').addEventListener('click', () => { stopNavigation(); invalidate(); });
-  element('btn-mode-street').addEventListener('click', () => {
+  on(element('btn-mode-orbit'), 'click', () => { stopNavigation(); invalidate(); });
+  on(element('btn-mode-street'), 'click', () => {
     if (!ready || profileRun || layer === 'prediction') return;
     if (getIsFlying()) toggleFlight(camera, controls, updateFlightUI);
     enableStreetMode();
     workspacePanel.closeOverlay();
     invalidate();
   });
-  element('btn-drone-flight').addEventListener('click', () => {
+  on(element('btn-drone-flight'), 'click', () => {
     if (!ready || profileRun || layer === 'prediction') return;
     if (getIsStreetMode()) disableStreetMode();
     toggleFlight(camera, controls, updateFlightUI);
     workspacePanel.closeOverlay();
   });
-  element('btn-reset-cam').addEventListener('click', () => { cancelProfile('View reset'); resetCamera(); });
-  element('btn-focus-building').addEventListener('click', focusBuilding);
-  element('btn-focus-tree').addEventListener('click', focusTree);
-  element('btn-close-drawer').addEventListener('click', closeTransectDrawer);
-  element('btn-sample-transect').addEventListener('click', sampleTransect);
-  element('btn-reset-default-scene').addEventListener('click', () => void loadScene('dc-03-26').catch(() => {}));
-  element('btn-retry-scene').addEventListener('click', () => void loadScene(requestedSceneId).catch(() => {}));
-  element('btn-view-source').addEventListener('click', () => {
+  on(element('btn-reset-cam'), 'click', () => { cancelProfile('View reset'); resetCamera(); });
+  on(element('btn-focus-building'), 'click', focusBuilding);
+  on(element('btn-focus-tree'), 'click', focusTree);
+  on(element('btn-close-drawer'), 'click', () => {
+    closeTransectDrawer();
+    clearTransectSelection();
+  });
+  on(element('btn-sample-transect'), 'click', sampleTransect);
+  on(element('btn-export-source'), 'click', downloadSourceRaster);
+  on(element('btn-reset-default-scene'), 'click', () => void loadScene('dc-03-26').catch(() => {}));
+  on(element('btn-retry-scene'), 'click', () => void loadScene(requestedSceneId).catch(() => {}));
+  on(element('btn-view-source'), 'click', () => {
     representation = 'surface';
     element('representation-select').value = representation;
     setLayer('prediction');
     void loadScene(requestedSceneId).catch(() => {});
   });
-  element('btn-profile').addEventListener('click', () => {
+  on(element('btn-profile'), 'click', () => {
     void profile().catch((error) => text('profile-result', error.message));
   });
-  element('btn-export-telemetry').addEventListener('click', exportTelemetry);
+  on(element('btn-export-telemetry'), 'click', exportTelemetry);
   setupBenchmarkModal();
   setupUploadZone();
+  on(element('saved-scene-select'), 'change', (event) => {
+    if (event.target.value) void loadScene(event.target.value).catch(() => {});
+  });
+  void refreshSceneCatalogue();
 }
 
-async function sampleTransect() {
-  if (!ready) return;
+async function refreshSceneCatalogue() {
+  catalogueAbort?.abort();
+  catalogueAbort = new AbortController();
+  const { signal } = catalogueAbort;
+  try {
+    const scenes = await fetchScenes({ signal });
+    if (signal.aborted) return;
+    const select = element('saved-scene-select');
+    select.replaceChildren(new Option('Choose a saved scene', ''));
+    for (const item of scenes) {
+      const label = [item.name, item.model_run, item.gsd_m ? `${item.gsd_m} m/px` : 'scale unknown'].filter(Boolean).join(' / ');
+      select.add(new Option(label, item.id));
+    }
+    select.value = requestedSceneId;
+    text('scene-catalog-status', `${scenes.length} saved scenes. Loading one does not replace its original height predictions.`);
+  } catch (error) {
+    if (error.name === 'AbortError') return;
+    text('scene-catalog-status', `Saved scenes unavailable: ${error.message}`);
+    logError('scene-catalogue', error);
+  }
+}
+
+async function downloadSourceRaster() {
+  if (!ready || !activeSceneData || exportAbort) return;
+  exportAbort = new AbortController();
+  const abort = exportAbort, id = activeSceneData.id;
+  updateGeometryControls();
+  text('export-source-status', 'Preparing original raster download...');
+  try {
+    const blob = await fetchSourceRaster(id, { signal: abort.signal });
+    if (abort.signal.aborted) return;
+    const url = URL.createObjectURL(blob), anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `${id}_source${blob.type.includes('tiff') ? '.tif' : '.bin'}`;
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    text('export-source-status', 'Original source raster downloaded. Display changes are not included.');
+  } catch (error) {
+    if (error.name === 'AbortError') return;
+    text('export-source-status', `Download failed: ${error.message}`);
+    logError('source-export', error);
+  } finally {
+    if (exportAbort === abort) exportAbort = null;
+    updateGeometryControls();
+  }
+}
+
+function clearTransectSelection() {
+  transectSelection = null;
+  transectPoints = [];
+  element('transect-overlay').setAttribute('hidden', '');
+  element('transect-pick-status').hidden = true;
+  element('three-canvas').style.cursor = '';
+  text('btn-sample-transect', 'Draw cross-section');
+}
+
+function updateTransectOverlay() {
+  const overlay = element('transect-overlay');
+  const hidden = layer !== 'prediction' || !transectPoints.length;
+  overlay.toggleAttribute('hidden', hidden);
+  if (hidden) return;
+  const width = renderer.domElement.clientWidth, height = renderer.domElement.clientHeight;
+  const points = transectPoints.map((point) => {
+    const projected = point.clone().project(camera);
+    return [(projected.x + 1) * width / 2, (1 - projected.y) * height / 2];
+  });
+  overlay.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  const [start, end = start] = points;
+  for (const [id, point] of [['transect-start-marker', start], ['transect-end-marker', end]]) {
+    element(id).setAttribute('cx', point[0]);
+    element(id).setAttribute('cy', point[1]);
+  }
+  element('transect-end-marker').toggleAttribute('hidden', points.length < 2);
+  const line = element('transect-selection-line');
+  for (const [key, value] of [['x1', start[0]], ['y1', start[1]], ['x2', end[0]], ['y2', end[1]]]) {
+    line.setAttribute(key, value);
+  }
+}
+
+function sampleTransect() {
+  if (!ready || profileRun) return;
+  if (transectSelection) {
+    clearTransectSelection();
+    return;
+  }
+  if (!getTerrainState().manifest.prediction) {
+    showError(new Error('The original source map is unavailable for selecting a cross-section.'));
+    return;
+  }
+  transectAbort?.abort();
+  clearTransectSelection();
+  hideInspectorBadge();
   workspacePanel.closeOverlay();
+  setLayer('prediction');
+  transectSelection = [];
+  text('btn-sample-transect', 'Cancel cross-section');
+  text('transect-pick-status', 'Select the start and end pixels on the source map. Draw cross-section again to cancel.');
+  element('transect-pick-status').hidden = false;
+  element('three-canvas').style.cursor = 'crosshair';
+}
+
+async function requestTransect(start, end) {
   const generation = loadGeneration;
   transectAbort?.abort();
   transectAbort = new AbortController();
   const abort = transectAbort;
   const button = element('btn-sample-transect');
   button.disabled = true;
-  const width = source.width - 1, height = source.height - 1;
   try {
-    const result = await fetchTransect(activeSceneData.id,
-      { x: Math.round(width * 0.1), y: Math.round(height * 0.2) },
-      { x: Math.round(width * 0.9), y: Math.round(height * 0.8) },
-      120, { signal: abort.signal });
+    const result = await fetchTransect(activeSceneData.id, start, end, 120, { signal: abort.signal });
     if (generation !== loadGeneration || abort.signal.aborted) return;
     renderElevationProfile({ ...result, source: { ...source, ...result.source }, scene_name: activeSceneData.name || activeSceneData.id });
   } catch (error) {
@@ -803,48 +977,91 @@ async function sampleTransect() {
 
 function setupBenchmarkModal() {
   const modal = element('benchmarkModal');
+  let reports = [];
+  const showReport = () => {
+    const report = reports.find((item) => item.id === element('benchmark-run').value);
+    const body = element('benchmark-tbody');
+    body.replaceChildren();
+    if (!report) {
+      text('benchmark-note', 'No recorded height evaluation is available.');
+      return;
+    }
+    for (const entry of report.stratified_results || []) {
+      const row = document.createElement('tr');
+      for (const value of [
+        entry.landscape_type,
+        finite(entry.within_3m) ? `${(entry.within_3m * 100).toFixed(1)}%` : 'Unavailable',
+        finite(entry.rmse_m) ? `${entry.rmse_m.toFixed(3)} m` : 'Unavailable',
+        finite(entry.mae_m) ? `${entry.mae_m.toFixed(3)} m` : 'Unavailable',
+        finite(entry.pearson_r) ? entry.pearson_r.toFixed(3) : 'Unavailable',
+      ]) {
+        const cell = document.createElement('td');
+        cell.textContent = value;
+        row.append(cell);
+      }
+      body.append(row);
+    }
+    const sourceHash = source?.provenance?.model?.checkpoint_sha256;
+    const configHash = source?.provenance?.model?.model_config_sha256;
+    text('benchmark-note', [
+      `${report.run}, ${report.tiles ?? 'unrecorded'} ${report.split} tiles. Metric AGL, not absolute DSM.`,
+      report.checkpoint_sha256 ? `Checkpoint ${report.checkpoint_sha256.slice(0, 12)}.` : 'Checkpoint hash not recorded.',
+      report.dataset_fingerprint ? `Selection ${report.dataset_fingerprint.slice(0, 12)}.` : 'Selection hash not recorded.',
+      sourceHash && report.checkpoint_sha256 && sourceHash !== report.checkpoint_sha256
+        ? 'This checkpoint differs from the active scene source.' : '',
+      configHash && report.model_config_sha256 && configHash !== report.model_config_sha256
+        ? 'This architecture configuration differs from the active scene source.' : '',
+      report.note,
+      'Compare only matching reference selections and protocols. These are not per-scene accuracy scores.',
+    ].filter(Boolean).join(' '));
+  };
+  on(element('benchmark-run'), 'change', showReport);
   const closeModal = () => {
+    benchmarkAbort?.abort();
     modal.classList.remove('open');
-    modal.setAttribute('aria-hidden', 'true');
+    modal.close();
+    modal.hidden = true;
     if (element('workspace-panel').hidden) element('btn-toggle-panel').focus();
     else element('btn-open-benchmarks').focus();
   };
-  element('btn-open-benchmarks').addEventListener('click', async () => {
+  on(element('btn-open-benchmarks'), 'click', async () => {
+    stopNavigation();
     workspacePanel.closeOverlay({ restoreFocus: false });
+    benchmarkAbort?.abort();
+    benchmarkAbort = new AbortController();
+    const abort = benchmarkAbort;
+    modal.hidden = false;
+    modal.showModal();
     modal.classList.add('open');
-    modal.setAttribute('aria-hidden', 'false');
     element('btn-close-modal').focus();
-    const body = element('benchmark-tbody');
-    body.replaceChildren();
+    element('benchmark-tbody').replaceChildren();
+    element('benchmark-run').replaceChildren(new Option('Loading reports', ''));
     text('benchmark-note', 'Loading recorded validation results…');
     try {
-      const data = await fetchBenchmarks();
-      const rows = data.stratified_results || [];
-      for (const entry of rows) {
-        const row = document.createElement('tr');
-        for (const value of [
-          entry.landscape_type || 'Unnamed dataset',
-          finite(entry.within_3m) ? `${(entry.within_3m * 100).toFixed(1)}%` : 'Unavailable',
-          finite(entry.rmse_m) ? `${entry.rmse_m} m` : 'Unavailable',
-          finite(entry.mae_m) ? `${entry.mae_m} m` : 'Unavailable',
-          finite(entry.pearson_r) ? entry.pearson_r : 'Unavailable',
-        ]) {
-          const cell = document.createElement('td');
-          cell.textContent = value;
-          row.append(cell);
-        }
-        body.append(row);
+      const data = await fetchBenchmarks({ signal: abort.signal });
+      if (!Array.isArray(data.runs)) throw new Error('The server did not return identified model reports.');
+      reports = data.runs;
+      const select = element('benchmark-run');
+      select.replaceChildren();
+      for (const report of reports) {
+        select.add(new Option(`${report.run} / ${report.tiles ?? '?'} ${report.split} tiles`, report.id));
       }
-      text('benchmark-note', [data.validation_dataset, data.note, !rows.length ? 'No validation results available.' : '',
-        'These dataset metrics are not a measured accuracy claim for the current scene.'].filter(Boolean).join(' '));
+      const model = source?.provenance?.model;
+      const matching = reports.find((report) => model?.checkpoint_sha256 && report.checkpoint_sha256 === model.checkpoint_sha256)
+        ?? reports.find((report) => report.run === model?.run) ?? reports[0];
+      if (matching) select.value = matching.id;
+      showReport();
     } catch (error) {
+      if (error.name === 'AbortError') return;
       text('benchmark-note', `Validation results unavailable: ${error.message}`);
       logError('benchmarks', error);
     }
   });
-  element('btn-close-modal').addEventListener('click', closeModal);
-  modal.addEventListener('click', (event) => { if (event.target === modal) closeModal(); });
-  modal.addEventListener('keydown', (event) => {
+  on(element('btn-close-modal'), 'click', closeModal);
+  on(modal, 'click', (event) => { if (event.target === modal) closeModal(); });
+  on(modal, 'cancel', (event) => { event.preventDefault(); closeModal(); });
+  on(modal, 'keydown', (event) => {
+    event.stopPropagation();
     if (event.key === 'Escape') {
       event.preventDefault();
       closeModal();
@@ -863,22 +1080,22 @@ function setupUploadZone() {
     text('upload-filename', opticalFile?.name || 'No optical file selected');
     setUploadStatus('Ready to estimate heights. Add an aligned height file only if you already have one.');
   };
-  dropzone.addEventListener('click', () => opticalInput.click());
-  dropzone.addEventListener('keydown', (event) => {
+  on(dropzone, 'click', () => opticalInput.click());
+  on(dropzone, 'keydown', (event) => {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
       opticalInput.click();
     }
   });
-  opticalInput.addEventListener('change', () => selectOptical(opticalInput.files[0]));
-  heightInput.addEventListener('change', () => {
+  on(opticalInput, 'change', () => selectOptical(opticalInput.files[0]));
+  on(heightInput, 'change', () => {
     heightFile = heightInput.files[0] || null;
     element('height-options').hidden = !heightFile;
     if (heightFile) element('height-input-details').open = true;
   });
-  dropzone.addEventListener('dragover', (event) => { event.preventDefault(); dropzone.classList.add('drag-over'); });
-  dropzone.addEventListener('dragleave', () => dropzone.classList.remove('drag-over'));
-  dropzone.addEventListener('drop', (event) => {
+  on(dropzone, 'dragover', (event) => { event.preventDefault(); dropzone.classList.add('drag-over'); });
+  on(dropzone, 'dragleave', () => dropzone.classList.remove('drag-over'));
+  on(dropzone, 'drop', (event) => {
     event.preventDefault();
     dropzone.classList.remove('drag-over');
     if (event.dataTransfer.files.length !== 1) {
@@ -887,17 +1104,17 @@ function setupUploadZone() {
     }
     selectOptical(event.dataTransfer.files[0]);
   });
-  element('height-encoding').addEventListener('change', () => {
+  on(element('height-encoding'), 'change', () => {
     const encoding = element('height-encoding').value;
     element('height-range-options').hidden = encoding !== 'png16-normalized';
     element('height-units-field').hidden = !['png16-normalized', 'float32'].includes(encoding);
   });
-  element('btn-clear-height').addEventListener('click', () => {
+  on(element('btn-clear-height'), 'click', () => {
     heightInput.value = '';
     heightFile = null;
     element('height-options').hidden = true;
   });
-  element('upload-form').addEventListener('submit', async (event) => {
+  on(element('upload-form'), 'submit', async (event) => {
     event.preventDefault();
     if (!opticalFile) { setUploadStatus('Choose the optical image first.', true); return; }
     const encoding = element('height-encoding').value;
@@ -957,6 +1174,7 @@ function setupUploadZone() {
       await loadScene(id, { preserveUpload: true });
       if (!abort.signal.aborted) {
         setUploadStatus('Source loaded.');
+        void refreshSceneCatalogue();
         workspacePanel.select('view');
         workspacePanel.closeOverlay();
       }
@@ -977,6 +1195,7 @@ function setUploadStatus(message, failed = false) {
 
 function invalidate() {
   dirty = true;
+  if (ready && !disposed && !fatalError && !document.hidden) activity = 'active';
   if (!initialized || disposed || fatalError || document.hidden || rendering || raf) return;
   raf = requestAnimationFrame(renderLoop);
 }
@@ -1002,6 +1221,7 @@ function renderLoop(time) {
       controlsChanged = controls.update();
     }
     camera.updateMatrixWorld();
+    updateTransectOverlay();
     const terrainChanged = updateTerrain(camera, renderer.domElement.clientHeight);
     const shouldRender = dirty || changed || controlsChanged || terrainChanged || (continuous && ready);
     dirty = false;
@@ -1247,6 +1467,9 @@ function exportTelemetry() {
 function disposeApp() {
   if (disposed) return;
   disposed = true;
+  stopNavigation();
+  cancelProfile('Renderer disposed');
+  uiEvents.abort();
   ready = false;
   cancelAnimationFrame(raf);
   clearInterval(diagnosticTimer);
@@ -1255,8 +1478,14 @@ function disposeApp() {
   inspectAbort?.abort();
   transectAbort?.abort();
   uploadAbort?.abort();
+  catalogueAbort?.abort();
+  exportAbort?.abort();
+  benchmarkAbort?.abort();
   resizeObserver?.disconnect();
   workspacePanel?.dispose();
+  disposeStreetNavigator();
+  closeTransectDrawer();
+  controls?.removeEventListener('change', invalidate);
   controls?.dispose();
   disposeTerrain();
   terrainInitialized = false;
@@ -1296,14 +1525,14 @@ window.__depthwizard = {
 
 function start() {
   workspacePanel = setupWorkspacePanel({ onOpen: stopNavigation });
-  window.addEventListener('pagehide', disposeApp, { once: true });
+  on(window, 'pagehide', disposeApp, { once: true });
   void init().catch((error) => {
     if (!initialized) handleRenderError(error);
     else if (!appError) showError(error);
     setLoader(false);
   });
 }
-if (document.readyState === 'loading') window.addEventListener('DOMContentLoaded', start, { once: true });
+if (document.readyState === 'loading') on(window, 'DOMContentLoaded', start, { once: true });
 else start();
 
 if (import.meta.hot) import.meta.hot.dispose(disposeApp);

@@ -20,7 +20,7 @@ try {
     assert.equal(await page.evaluate(() => window.__depthwizard.error), null);
   };
   await settle();
-  assert.equal(await page.locator('#building-height-slider').inputValue(), '2');
+  assert.equal(await page.locator('#building-height-slider').inputValue(), '1');
   assert.equal(await page.locator('#building-crisp-toggle').isChecked(), true);
   let before = await page.evaluate(() => window.__depthwizard.getStats().renderedFrames);
   await page.evaluate(() => window.__depthwizard.focusBuilding());

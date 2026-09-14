@@ -59,8 +59,10 @@ class CanopyViewTests(unittest.TestCase):
             packet = canopy_view.foliage_for_tile(source, 0, 0, 0)
             self.assertEqual(packet["version"], 2)
             self.assertEqual(packet["geometry"], "connected-source-envelopes")
-            self.assertGreater(len(packet["samples"]), 0)
+            self.assertTrue(np.any(canopy_view.support_mask(source, (0, 0, 1, 1)) > 0))
             self.assertLessEqual(len(packet["samples"]), canopy_view.MAX_SOURCE_SAMPLES)
+            self.assertEqual(packet["cluster_triangles"], [])
+            self.assertEqual(len({tuple(sample[:2]) for sample in packet["samples"]}), len(packet["samples"]))
             for x, y, base, top, *rgb in packet["samples"]:
                 self.assertEqual(source.canopy_mask[y, x], 1)
                 self.assertEqual(base, float(ground[y, x]))
@@ -70,7 +72,8 @@ class CanopyViewTests(unittest.TestCase):
                 yy, xx = canopy_geometry.triangle_pixels([packet["samples"][i][:2] for i in face], source.surface.shape)
                 self.assertTrue(np.all(source.canopy_mask[yy, xx] == 1))
             manifest = scene_stream.manifest(source)
-            self.assertGreaterEqual(manifest["tiles"][0]["max_height"], max(item[3] for item in packet["samples"]))
+            self.assertGreaterEqual(manifest["tiles"][0]["max_height"],
+                                    float(source.canopy_surface[source.canopy_mask == 1].max()))
             root = manifest["tiles"][0]
         response = self.client.get(root["ground_url"])
         self.assertEqual(response.status_code, 200)
@@ -85,6 +88,20 @@ class CanopyViewTests(unittest.TestCase):
         self.assertEqual((directory / "surface.tif").read_bytes(), unchanged)
         self.assertEqual(self.client.get("/api/inspect/fixture?x=110&y=80").json()["metrics"]["native_height"],
                          float(original[80, 110]))
+        upper = self.client.get(root["canopy_height_url"])
+        self.assertEqual(upper.status_code, 200)
+        self.assertTrue(np.any(np.frombuffer(upper.content, dtype="<f4") > 2))
+        base = self.client.get(root["canopy_base_url"])
+        self.assertEqual(base.status_code, 200)
+        self.assertTrue(np.all(np.frombuffer(base.content, dtype="<f4") <= np.frombuffer(upper.content, dtype="<f4")))
+        shell = self.client.get(root["canopy_shell_url"])
+        self.assertEqual(shell.status_code, 200)
+        self.assertEqual(shell.json()["representation"], "canopy-shell-footprints")
+        self.assertGreater(len(shell.json()["patches"]), 0)
+        support = self.client.get(root["canopy_support_url"])
+        self.assertEqual(support.status_code, 200)
+        self.assertEqual(len(support.content), int(np.prod(root["canopy_support"]["size"])))
+        self.assertTrue(set(support.content) <= {0, 128, 255})
 
     def test_canopy_does_not_flatten_actual_terrain_slopes(self):
         ground, original, _, _, _ = self.fixture.scene()
@@ -165,6 +182,32 @@ class CanopyViewTests(unittest.TestCase):
 
 
 class ConnectedCanopyGeometryTests(unittest.TestCase):
+    def test_shell_interpolation_carriers_preserve_height_above_local_ground(self):
+        yy, xx = np.mgrid[:65, :97]
+        ground = (100 + 4 * xx + 2 * yy).astype(np.float32)
+        valid = (xx >= 30) & (xx <= 50) & (yy >= 20) & (yy <= 40)
+        agl = np.where(valid, 4, 0).astype(np.float32)
+        original_ground, original_agl = ground.copy(), agl.copy()
+        source = SimpleNamespace(surface=ground, width=97, height=65, source={"gsd_m": 0.5})
+
+        upper, lower, patches = canopy_geometry.canopy_shell_field(source, valid, agl)
+
+        self.assertGreater(len(patches), 0)
+        np.testing.assert_allclose(upper - ground, 4, atol=1e-5, rtol=0)
+        self.assertTrue(np.all(lower >= ground))
+        self.assertTrue(np.all(lower <= upper))
+        # The same invariant must survive the interpolation used at clipped edges.
+        xs = np.array([0.25, 29.5, 39.25, 50.5, 95.75])
+        ys = np.array([0.5, 19.5, 30.25, 40.5, 63.75])
+        np.testing.assert_allclose(
+            scene_source.bilinear(upper, xs, ys) - scene_source.bilinear(ground, xs, ys),
+            4, atol=1e-5, rtol=0,
+        )
+        np.testing.assert_array_equal(ground, original_ground)
+        np.testing.assert_array_equal(agl, original_agl)
+        self.assertFalse(upper.flags.writeable)
+        self.assertFalse(lower.flags.writeable)
+
     def source(self, size=97, *, centres=((47, 43),), holes=True):
         yy, xx = np.mgrid[:size, :size]
         valid = ((xx > 5) & (xx < size - 6) & (yy > 5) & (yy < size - 6))
@@ -278,6 +321,46 @@ class ConnectedCanopyGeometryTests(unittest.TestCase):
         self.assertEqual(packet["display_counts"]["unresolved_patches"], 1)
         self.assertEqual(packet["display_counts"]["unresolved_top_triangles"], len(packet["cluster_triangles"]))
 
+    def test_surface_support_preserves_every_accepted_pixel_without_inventing_instances(self):
+        source = self.source(size=129, centres=(), holes=True)
+        source.canopy_mask[80:86, 50:56] = 2
+        before = source.canopy_surface.copy()
+        for level in range(3):
+            reconstructed = np.zeros(source.surface.shape, np.uint8)
+            for y in range(1 << level):
+                for x in range(1 << level):
+                    bounds = scene_stream.tile_bounds(level, x, y)
+                    layout = canopy_view.support_layout(source, bounds)
+                    mask = canopy_view.support_mask(source, bounds)
+                    left, top = layout["origin"]
+                    x0, y0, x1, y1 = canopy_view._tile_pixels(source, level, x, y)
+                    reconstructed[y0:y1, x0:x1] = mask[y0 - top:y1 - top, x0 - left:x1 - left]
+            np.testing.assert_array_equal(reconstructed == 255, source.canopy_mask == 1)
+            self.assertFalse(np.any(reconstructed == 128), "No crown may be invented for unseeded canopy")
+        np.testing.assert_array_equal(source.canopy_surface, before)
+        self.assertEqual(source.trees["crowns"], [])
+
+    def test_source_pixel_support_excludes_low_heights_and_retains_crown_boundaries(self):
+        source = self.source(centres=((47, 43),), holes=True)
+        source.canopy_surface[80, 80] = source.surface[80, 80] + 1
+        mask = canopy_view.support_mask(source, (0, 0, 1, 1))[1:-1, 1:-1]
+        self.assertEqual(mask.shape, source.surface.shape)
+        accepted = (source.canopy_mask == 1) & (source.canopy_surface - source.surface >= 2)
+        np.testing.assert_array_equal(mask > 0, accepted)
+        self.assertTrue(np.any(mask == 128))
+        self.assertTrue(np.any(mask == 255))
+        self.assertEqual(mask[80, 80], 0)
+        field = canopy_view._field(source)
+        covered = np.zeros(source.surface.shape, bool)
+        for crown in field.crowns:
+            for face in crown["triangles"]:
+                yy, xx = canopy_geometry.triangle_pixels([crown["points"][i] for i in face],
+                                                         source.surface.shape, margin=-0.5)
+                covered[yy, xx] = True
+        interior = canopy_geometry.ndimage.binary_erosion(covered, structure=np.ones((3, 3), bool))
+        np.testing.assert_array_equal(mask == 128, accepted & interior)
+        self.assertTrue(np.all(mask[accepted & covered & ~interior] == 255))
+
     def test_unresolved_patch_counts_are_not_tree_counts(self):
         source = self.source(centres=(), holes=False)
         source.canopy_mask[:] = 0
@@ -289,6 +372,18 @@ class ConnectedCanopyGeometryTests(unittest.TestCase):
         self.assertEqual(packet["display_counts"]["crown_envelopes"], 0)
         self.assertEqual(packet["display_counts"]["estimated_stems"], 0)
         self.assertEqual(canopy_geometry.triangle_patch_count([[0, 1, 2], [2, 1, 3], [3, 4, 5]]), 2)
+
+    def test_shell_thickness_tapers_with_source_spacing_without_lowering_ground(self):
+        source = self.source(size=97, centres=(), holes=False)
+        source.source["gsd_m"] = 0.3
+        original = source.canopy_surface.copy()
+        field = canopy_view._field(source)
+        self.assertAlmostEqual(float(field.upper[6, 6] - field.lower[6, 6]), 0.36, places=4)
+        self.assertAlmostEqual(float(field.upper[48, 48] - field.lower[48, 48]), 8 * 0.35, places=4)
+        np.testing.assert_array_equal(source.canopy_surface, original)
+        self.assertFalse(field.upper.flags.writeable)
+        self.assertFalse(field.lower.flags.writeable)
+        self.assertGreater(len(field.patches), 0)
 
     def test_packets_are_deterministic_even_if_candidate_input_order_changes(self):
         source = self.source(centres=((30, 30), (69, 63)))
@@ -302,7 +397,13 @@ class ConnectedCanopyGeometryTests(unittest.TestCase):
         first = canopy_view.foliage_for_tile(source, 0, 0, 0)
         source.source["gsd_m"] = 0.17
         again = canopy_view.foliage_for_tile(source, 0, 0, 0)
-        self.assertEqual(first, again)
+        for key in ("samples", "crowns", "cluster_triangles", "source_revision", "semantic_revision", "display_tops"):
+            self.assertEqual(first[key], again[key])
+        for a, b in zip(first["trunks"], again["trunks"]):
+            self.assertEqual({key: value for key, value in a.items() if key != "display_base_height"},
+                             {key: value for key, value in b.items() if key != "display_base_height"})
+        self.assertNotEqual(first["display_bases"], again["display_bases"],
+                            "Only the estimated underside thickness uses physical horizontal spacing")
 
     def test_bounds_include_complete_border_crown_and_off_tile_native_extrema(self):
         source = self.source(size=129, centres=((62, 45),), holes=False)

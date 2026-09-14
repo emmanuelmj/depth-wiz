@@ -140,7 +140,8 @@ class GroundViewTests(unittest.TestCase):
             semantics["source_revision"] = original.revision
         path.write_text(json.dumps(semantics))
         with scene_source.open_view("fixture", "structured") as observed:
-            self.assertEqual(observed.buildings["objects"], [])
+            self.assertEqual(len(observed.buildings["objects"]), 1)
+            self.assertEqual(observed.buildings["objects"][0]["foundation_fit"]["method"], "local-agl-zero-plane")
         with scene_source.open_view("fixture", "terrain") as ground:
             self.assertEqual(len(ground.buildings["objects"]), 1)
             self.assertEqual(ground.buildings["objects"][0]["foundation_fit"]["method"], "local-agl-zero-plane")

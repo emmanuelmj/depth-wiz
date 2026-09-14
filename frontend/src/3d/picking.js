@@ -18,7 +18,7 @@ export function pickTerrainPixel(event, camera, canvas) {
   return pickTerrainRay(raycaster.ray);
 }
 
-export function setupTerrainPicking(canvas, onPick) {
+export function setupTerrainPicking(canvas, onPick, { signal } = {}) {
   let start = null;
   const cancel = () => { start = null; };
   canvas.addEventListener('pointerdown', (event) => {
@@ -27,20 +27,20 @@ export function setupTerrainPicking(canvas, onPick) {
       return;
     }
     start = { id: event.pointerId, x: event.clientX, y: event.clientY, dragged: false };
-  });
+  }, { signal });
   canvas.addEventListener('pointermove', (event) => {
     if (start && event.pointerId === start.id &&
         Math.hypot(event.clientX - start.x, event.clientY - start.y) > 5) {
       start.dragged = true;
     }
-  });
+  }, { signal });
   canvas.addEventListener('pointerup', (event) => {
     const isClick = start && event.pointerId === start.id && !start.dragged &&
       Math.hypot(event.clientX - start.x, event.clientY - start.y) <= 5;
     cancel();
     if (isClick) onPick(event);
-  });
-  canvas.addEventListener('pointercancel', cancel);
-  window.addEventListener('blur', cancel);
-  document.addEventListener('visibilitychange', () => { if (document.hidden) cancel(); });
+  }, { signal });
+  canvas.addEventListener('pointercancel', cancel, { signal });
+  window.addEventListener('blur', cancel, { signal });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) cancel(); }, { signal });
 }

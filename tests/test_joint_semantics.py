@@ -111,6 +111,16 @@ class JointSemanticTests(unittest.TestCase):
         self.assertTrue(np.any(np.frombuffer(original, dtype="<f4") > 2))
         self.assertTrue(np.all(np.frombuffer(ground, dtype="<f4") == 0))
 
+    def test_agl_only_structured_view_uses_local_foundations_without_replacing_source_heights(self):
+        uploaded = self.upload()
+        with patch.object(reconstruction, "open_structured", wraps=reconstruction.open_structured) as prepare:
+            response = self.client.get(f"/api/scenes/{uploaded['id']}/stream?view=structured")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(prepare.call_args.kwargs["local_ground"])
+        self.assertGreater(response.json()["source"]["reconstruction"]["counts"]["meshed_buildings"], 0)
+        with scene_source.open_source(uploaded["id"]) as source:
+            np.testing.assert_array_equal(source.surface, self.height)
+
     def test_existing_source_runs_selected_head_once_without_replacing_original_heights(self):
         original = np.full(self.height.shape, 3.25, np.float32)
         self.fixture.fixture.scene("existing", surface=original, rgb=self.rgb, product="AGL")

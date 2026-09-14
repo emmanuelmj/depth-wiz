@@ -327,6 +327,60 @@ test('unresolved canopy is diagnostic data, not an optical sheet or invented tre
   materials.dispose();
 });
 
+test('continuous canopy coverage keeps complete closed crowns but omits redundant cluster volumes', () => {
+  const { manifest, node, payload } = fixture();
+  const materials = new CanopyMaterials(manifest);
+  const canopy = new CanopyMeshes(payload, manifest, node, materials, 'optical', { canopySupport: {} });
+  assert.ok(canopy.meshes.every((mesh) => mesh.userData.kind !== 'cluster'));
+  const crown = canopy.meshes.find((mesh) => mesh.userData.kind === 'foliage');
+  assert.ok(crown);
+  assert.ok([...edgeCounts(crown.geometry).values()].every((count) => count === 2));
+  assert.equal(canopy.stems, payload.trunks.length);
+  canopy.dispose();
+  materials.dispose();
+});
+
+test('unified canopy has no competing crown skins while retaining source-supported anatomy and bounds', () => {
+  const { manifest, node, payload } = fixture();
+  manifest.source.reconstruction.trees.geometry_parameters = { upper_surface: 'unified-across-crown-candidates' };
+  const materials = new CanopyMaterials(manifest);
+  const canopy = new CanopyMeshes(payload, manifest, node, materials, 'optical', { canopySupport: {} });
+  assert.ok(canopy.meshes.every((mesh) => ['trunk', 'branch'].includes(mesh.userData.kind)));
+  assert.equal(canopy.crowns, 0);
+  assert.equal(canopy.stems, payload.trunks.length);
+  assert.ok(canopy.boundsById.get(payload.crowns[0].id).max.y >= 12);
+  canopy.dispose();
+  materials.dispose();
+});
+
+test('estimated stems and branch ends attach inside the fitted thin canopy body', () => {
+  const { manifest, node, payload } = fixture();
+  manifest.source.reconstruction.trees.geometry_parameters = { upper_surface: 'unified-across-crown-candidates' };
+  payload.display_tops = payload.samples.map((sample) => sample[3]);
+  payload.display_bases = payload.samples.map((sample) => sample[3] - 0.5);
+  for (const trunk of payload.trunks) {
+    trunk.display_top_height = trunk.top_height;
+    trunk.display_base_height = trunk.top_height - 0.5;
+  }
+  const materials = new CanopyMaterials(manifest);
+  const canopy = new CanopyMeshes(payload, manifest, node, materials, 'optical', { canopySupport: {} });
+  const stem = canopy.meshes.find((mesh) => mesh.userData.kind === 'trunk');
+  assert.ok(Math.abs(stem.geometry.boundingBox.max.y - (payload.trunks[0].top_height - 0.25)) < 1e-5);
+  const branches = canopy.meshes.find((mesh) => mesh.userData.kind === 'branch');
+  const { sourcePixel, nativeHeight } = branches.geometry.attributes;
+  for (const sampleId of payload.trunks[0].branch_samples) {
+    const sample = payload.samples[sampleId];
+    for (let i = 0; i < sourcePixel.count; i += 1) {
+      if (sourcePixel.getX(i) === sample[0] && sourcePixel.getY(i) === sample[1]) {
+        assert.ok(nativeHeight.getX(i) > payload.display_bases[sampleId]);
+        assert.ok(nativeHeight.getX(i) < payload.display_tops[sampleId]);
+      }
+    }
+  }
+  canopy.dispose();
+  materials.dispose();
+});
+
 test('unresolved patches touching at a source vertex retain separate closed boundary fans', () => {
   const { manifest, node } = fixture();
   const payload = {

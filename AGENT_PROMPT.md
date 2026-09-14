@@ -50,7 +50,7 @@ remain distinct. Preserve native pixels, units, georeference and provenance in
 inspection, maps, transects and exports. The independent source map must still
 show original AGL when the 3D scene uses a reference-fused DSM.
 
-Default 2x building height and architectural roof planes are reversible display
+Native 1x building height and shape-preserving roof cleanup are the defaults; exaggeration is a reversible display
 choices above fitted foundations. They are not corrected predictions.
 Canopy anatomy is estimated; uncertain pixels do not justify random trees.
 Do not restore terrain skirts, coarse-only building cutouts, missing replacement
@@ -59,18 +59,20 @@ meshes, fabricated facades or translucent unresolved-canopy sheets.
 ## Immediate remaining work
 
 1. Make checkpoint/data provisioning and the cached demo reproducible.
-2. Score the frozen current CHMv2 model on real held-out GAMUS AGL references.
-3. Use GOLD building/tree classes for stratification, not predicted classes or
-   successfully reconstructed objects.
+2. Address measured current-model errors without tuning against the frozen test set.
+3. Preserve the completed GOLD-class AGL evaluation and its original predictions.
 4. Keep any calibration partition geographically separate from evaluation.
 5. Implement scene-bound immutable GCP derivation before exposing live GCP UI.
 6. Omit absolute DSM accuracy claims until datum-compatible independent
    reference evaluation exists.
 7. Rehearse startup, readiness, offline limits and failure recovery.
 
-The measured 2.11 m MAE / 4.53 m RMSE result belongs to an older ViT-B model on
-30 GAMUS test tiles. Current CHMv2 segmentation diagnostics are not height
-evaluation and are not a deployment approval. Never relabel these results.
+The current CHMv2-in3 model measured 2.308 m MAE / 5.190 m RMSE on 30 frozen
+GAMUS test tiles, with 9.114 m building RMSE and 6.035 m tree RMSE. The
+content-bound report is `training/evaluation/chmv2-in3-gamus30.json`.
+The earlier 2.11 m MAE / 4.53 m RMSE result belongs to ViT-B; different
+model-specific inference protocols preclude a controlled architecture ranking.
+Neither result establishes absolute DSM accuracy or deployment approval.
 
 ## Implementation rules
 
@@ -92,9 +94,10 @@ the outer workspace repository without authorization.
 | Document | Purpose |
 |---|---|
 | `ANTIGRAVITY_HANDOFF.md` | Current authoritative implementation assignment |
+| `COMPLETION_STATUS.md` | Current measured results, implemented repairs and unmet acceptance gates |
 | `checkpoints/README.md` | Checkpoint identity and provider setup |
 | `training/README.md` | Supervised semantic evaluation and promotion |
-| `docs/02_ARCHITECTURE.md` | Application module ownership |
+| `ARCHITECTURE.md` | Current diagrams and application module ownership |
 | `docs/04_DATABASE_AND_STORAGE.md` | Catalogue and storage |
 | `docs/05_TRD_AND_API_SPECS.md` | Source, stream, geometry and API contracts |
 | `docs/07_FRONTEND_IMPLEMENTATION.md` | Renderer lifecycle, coordinates and resources |

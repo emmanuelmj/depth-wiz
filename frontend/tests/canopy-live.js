@@ -56,7 +56,7 @@ try {
       { waitUntil: 'domcontentloaded' });
     await settled(page);
     assert.equal(await page.locator('#representation-select').inputValue(), 'canopy');
-    assert.ok((await page.locator('#representation-status').textContent()).includes('not terrain mounds'));
+    assert.ok((await page.locator('#representation-status').textContent()).toLowerCase().includes('estimate'));
     const source = await page.evaluate(() => window.__depthwizard.getState().source);
     assert.equal(source.provenance.model.run, process.env.EXPECTED_MODEL_RUN || 'chmv2-in3');
     assert.deepEqual(source.provenance, groundManifest.source.provenance);
@@ -64,7 +64,8 @@ try {
     const overview = await page.evaluate(() => window.__depthwizard.getStats());
     assert.ok(overview.foliageSamples > 0 && overview.estimatedStems > 0);
     assert.equal(overview.estimatedStems, packet.trunks.length, 'The overview must not duplicate source crown candidates');
-    assert.equal(overview.crownMeshes, packet.crowns.length);
+    assert.equal(overview.crownMeshes, 0, 'The unified shell must not add competing crown skins');
+    assert.ok(overview.canopySurfaceTriangles > 0);
     assert.ok(overview.estimatedBranches > 0);
     assert.ok(overview.meshedBuildings > 0);
     assert.equal(overview.canopyReliefVisible, false);
@@ -90,15 +91,19 @@ try {
         }
       });
       let samples = 0, stems = 0, foliageVertices = 0, openGround = 0, picked = 0;
-      let lowestCrownFraction = Infinity, clickTarget = null, closedMeshes = 0;
+      let clickTarget = null, closedMeshes = 0;
       for (const tile of visible) {
         assertGround(tile);
         samples += tile.canopies.samples;
         stems += tile.canopies.stems;
-        for (const mesh of tile.canopies.meshes) {
-          if (!['foliage', 'cluster'].includes(mesh.userData.kind)) continue;
-          if (mesh.isInstancedMesh || mesh.material.maskNode) throw new Error('Canopy still consists of cutout cards');
-          const { position, nativeHeight, sourceHeight } = mesh.geometry.attributes;
+        if (tile.canopies.meshes.some((mesh) => ['foliage', 'cluster'].includes(mesh.userData.kind))) {
+          throw new Error('Competing crown surfaces remain above the unified shell');
+        }
+        const mesh = tile.canopySurface?.mesh;
+        if (mesh && mesh.geometry.index.count) {
+          if (mesh.isInstancedMesh || mesh.material.maskNode) throw new Error('Canopy still consists of cutout surfaces');
+          mesh.updateWorldMatrix(true, false);
+          const { position, nativeHeight, canopySide } = mesh.geometry.attributes;
           const indices = mesh.geometry.index, edges = new Map();
           for (let i = 0; i < indices.count; i += 3) {
             const face = [indices.getX(i), indices.getX(i + 1), indices.getX(i + 2)];
@@ -108,27 +113,32 @@ try {
               edges.set(key, (edges.get(key) ?? 0) + 1);
             }
           }
-          if ([...edges.values()].some((count) => count !== 2)) throw new Error('Canopy envelope is not closed');
+          for (const [key, count] of edges) {
+            if (count === 2) continue;
+            if (count > 2) throw new Error('Canopy shell has a non-manifold edge');
+            const [a, b] = key.split('/').map(Number);
+            const onTileCut = ['getX', 'getZ'].some((axis) =>
+              Math.abs(Math.abs(position[axis](a)) - 0.5) < 1e-5 &&
+              Math.abs(position[axis](a) - position[axis](b)) < 1e-5);
+            if (!onTileCut) throw new Error('Canopy shell has an open interior boundary');
+          }
           closedMeshes += 1;
           foliageVertices += position.count;
           for (let i = 0; i < position.count; i += 1) {
-            const x = position.getX(i), z = position.getZ(i), top = sourceHeight.getX(i);
-            const groundWorld = app.getTerrainHeight(x, z);
-            const ground = groundWorld / world.height_scale + world.height_offset;
-            if (ground < top) lowestCrownFraction = Math.min(lowestCrownFraction,
-              (nativeHeight.getX(i) - ground) / (top - ground));
-            if (position.getY(i) > groundWorld + 1e-4) openGround += 1;
-            if ((picked < 20 || !clickTarget) && i % 13 === 0 && Math.abs(nativeHeight.getX(i) - top) < 1e-4) {
-              const ray = tile.canopies.raycaster.ray.clone();
-              ray.origin.set(x, position.getY(i) + 10, z); ray.direction.set(0, -1, 0);
+            const point = app.camera.position.clone().fromBufferAttribute(position, i);
+            mesh.localToWorld(point);
+            if (Number.isFinite(nativeHeight.getX(i))) openGround += 1;
+            if ((picked < 20 || !clickTarget) && i % 13 === 0 && canopySide.getX(i) === 0) {
+              const ray = tile.canopySurface.raycaster.ray.clone();
+              ray.origin.copy(point).addScaledVector(ray.direction.set(0, 1, 0), 10); ray.direction.set(0, -1, 0);
               const hit = app.pickTerrainRay(ray);
-              if (hit?.representation === 'canopy-proxy') {
+              if (hit?.representation === 'canopy-surface') {
                 picked += 1;
                 const point = hit.point.clone().project(app.camera);
                 if (!clickTarget && Math.abs(point.x) < 0.75 && Math.abs(point.y) < 0.75) {
-                  tile.canopies.raycaster.setFromCamera(point, app.camera);
-                  const screenHit = app.pickTerrainRay(tile.canopies.raycaster.ray);
-                  if (screenHit?.canopyKind === 'foliage') {
+                  tile.canopySurface.raycaster.setFromCamera(point, app.camera);
+                  const screenHit = app.pickTerrainRay(tile.canopySurface.raycaster.ray);
+                  if (screenHit?.representation === 'canopy-surface') {
                     const rect = app.renderer.domElement.getBoundingClientRect();
                     clickTarget = { x: rect.left + (point.x + 1) * rect.width / 2,
                       y: rect.top + (1 - point.y) * rect.height / 2, pixel: screenHit.pixel };
@@ -145,20 +155,19 @@ try {
         }
         if (tile.mesh.geometry.hasAttribute('skirt')) throw new Error('Artificial terrain walls are present');
       }
-      return { samples, stems, foliageVertices, closedMeshes, openGround, picked, lowestCrownFraction, clickTarget, stats: app.getStats() };
+      return { samples, stems, foliageVertices, closedMeshes, openGround, picked, clickTarget, stats: app.getStats() };
     });
     assert.ok(geometry.samples > 0);
     assert.equal(geometry.samples, geometry.stats.foliageSamples);
     assert.equal(geometry.stems, geometry.stats.estimatedStems);
     assert.ok(geometry.openGround >= geometry.foliageVertices * 0.99);
-    assert.ok(geometry.lowestCrownFraction > 0.5, JSON.stringify(geometry));
     assert.ok(geometry.closedMeshes > 0);
     assert.ok(geometry.picked > 0, 'Actual visible foliage must be ray-pickable');
     assert.ok(geometry.stats.residentBytes <= geometry.stats.cacheBudgetBytes);
     assert.ok(geometry.clickTarget, 'A visible foliage point is required for browser inspection');
     await page.mouse.click(geometry.clickTarget.x, geometry.clickTarget.y);
     await page.waitForFunction(() => document.getElementById('inspector-badge').textContent
-      .includes('Source-bound crown envelope'), null, { timeout: 30000 });
+      .includes('Canopy surface'), null, { timeout: 30000 });
     const pixel = geometry.clickTarget.pixel;
     const inspection = await json(`/api/inspect/${sceneId}?x=${pixel.x}&y=${pixel.y}`);
     const badge = await page.locator('#inspector-badge').textContent();

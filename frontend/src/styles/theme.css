@@ -151,6 +151,9 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round
 .viewport-center { flex: 1; position: relative; background: #050811; }
 .viewport-center::after { content: none; }
 #three-canvas { width: 100%; height: 100%; display: block; }
+.transect-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; stroke: #f4cc76; stroke-width: 2; z-index: 9; }
+.transect-overlay circle { fill: #f4cc76; stroke: #192127; }
+.scene-tool-notice { position: absolute; top: 14px; left: 14px; right: 194px; width: fit-content; max-width: calc(100% - 208px); padding: 10px 12px; border: 1px solid #897651; border-radius: 4px; background: #202620; color: #f4e0b6; font-size: 12px; line-height: 1.5; z-index: 10; pointer-events: none; }
 
 /* HUD OVERLAYS ON VIEWPORT */
 .viewport-overlay-controls { position: absolute; top: 16px; right: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 10; }
@@ -164,6 +167,8 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round
 .inspector-close { cursor: pointer; color: var(--text-muted); }
 .inspector-close:hover { color: #FFFFFF; }
 .inspector-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; font-family: var(--font-mono); font-size: 12px; }
+.inspector-display { font: 600 13px/1.6 var(--font-mono); color: var(--text-primary); }
+.inspector-badge .inspector-grid { margin-top: 14px; border-top: 1px solid var(--border-subtle); padding-top: 12px; }
 .inspector-metric-label { color: var(--text-muted); font-size: 10px; text-transform: uppercase; }
 .inspector-metric-value { color: #FFFFFF; font-weight: 700; font-size: 13px; }
 
@@ -248,11 +253,14 @@ button:focus-visible, input:focus-visible, select:focus-visible, [role="button"]
   .hud-btn { font-size: 11px; padding: 7px 9px; }
   .inspector-badge { right: 12px; bottom: 12px; min-width: 0; }
   .icon-button { width: 38px; height: 38px; }
+  .scene-tool-notice { top: 124px; right: 12px; left: 12px; max-width: calc(100% - 24px); }
 }
 
 /* BENCHMARKS SCORECARD MODAL */
 .modal-backdrop { position: fixed; inset: 0; background: rgba(5, 8, 17, 0.75); backdrop-filter: blur(8px); z-index: 100; display: flex; align-items: center; justify-content: center; opacity: 0; pointer-events: none; transition: opacity 0.2s ease; }
 .modal-backdrop.open { opacity: 1; pointer-events: auto; }
+dialog.modal-backdrop { margin: 0; padding: 0; width: 100%; height: 100%; max-width: none; max-height: none; border: 0; color: var(--text-primary); }
+dialog.modal-backdrop::backdrop { background: rgba(5, 8, 17, 0.6); }
 .modal-content { background: var(--bg-panel); border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); width: 680px; max-width: 90vw; max-height: calc(100dvh - 32px); box-shadow: 0 25px 60px rgba(0, 0, 0, 0.8); overflow: auto; }
 .modal-header { display: flex; align-items: center; justify-content: space-between; padding: 16px 24px; border-bottom: 1px solid var(--border-subtle); }
 .modal-title { font-size: 16px; font-weight: 700; color: #FFFFFF; display: flex; align-items: center; gap: 8px; }

@@ -82,6 +82,8 @@ export function setTerrainShadows(enabled) {
   invalidate();
 }
 
+export function setCanopyGroundMuted(enabled) { terrain?.setCanopyGroundMuted(enabled); }
+
 export function disposeTerrain() {
   generation += 1;
   terrain?.dispose();

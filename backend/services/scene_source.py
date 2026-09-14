@@ -364,11 +364,21 @@ def _load(scene_id: str) -> SceneSource:
     if product == "rDSM":
         calibrated = False
         warnings.append("rDSM is relative to local ground, not absolute terrain elevation.")
+    from backend.services.source_identity import identify_rgb
+    identity = identify_rgb(rgb)
+    if metadata.get("source_identity") is not None and metadata["source_identity"] != identity:
+        raise HTTPException(409, "Stored source identity does not match the decoded RGB")
     gsd = georef.get("gsd_m")
     if not gsd and not georef.get("warning") and metadata.get("gsd_source") and finite_number(metadata.get("gsd_m"), positive=True):
         gsd = float(metadata["gsd_m"])
     if gsd is None:
-        warnings.append("Ground sampling distance is unknown/unverified; horizontal coordinates are pixels.")
+        if identity:
+            gsd = identity["gsd_m"]
+            warnings = [warning for warning in warnings if warning !=
+                        "Ground sampling distance is unknown; no metric slope or horizontal distances are available."]
+            warnings.append("GSD restored from an exact reviewed RGB match to published dataset resolution; no geographic coordinates were inferred.")
+        else:
+            warnings.append("Ground sampling distance is unknown/unverified; horizontal coordinates are pixels.")
     if georef.get("warning"):
         warnings.append(georef["warning"])
     if units != "m" or gsd is None:
@@ -389,6 +399,8 @@ def _load(scene_id: str) -> SceneSource:
         raise HTTPException(422, "AGL raster contains negative heights")
     digest = hashlib.sha256(row_key.encode())
     digest.update(b"scene-stream-v1.1")
+    if identity:
+        digest.update(json.dumps({"source_identity": identity, "gsd_m": gsd}, sort_keys=True).encode())
     for path in paths:
         digest.update(str(path.relative_to(PROJECT_ROOT)).encode())
         with path.open("rb") as stream:
@@ -399,6 +411,8 @@ def _load(scene_id: str) -> SceneSource:
         raise HTTPException(409, "Scene source changed during preparation; retry")
     source = SceneSource(row, metadata, digest.hexdigest()[:24], signature, surface, rgb, {
         "width": surface.shape[1], "height": surface.shape[0], "gsd_m": gsd,
+        "gsd_source": metadata.get("gsd_source") or (identity["gsd_source"] if identity else None),
+        "source_identity": identity,
         "product": product, "calibrated": calibrated, "units": units, "representation": "surface",
         "label": str(label)[:400], "warnings": list(dict.fromkeys(warnings)),
         "height_encoding": metadata.get("height_encoding"),
@@ -462,7 +476,7 @@ def open_view(scene_id: str, view: str = "surface"):
             yield canopy
         return
     from backend.services.reconstruction import open_structured
-    with open_structured(original) as structured:
+    with open_structured(original, local_ground=ground_reference_info(original).get("kind") == "local-plane") as structured:
         yield structured
 
 

@@ -14,6 +14,7 @@ const MAX_PARTS = 512;
 const MAX_GRID_VERTICES = 324;
 const GRID_MODEL = 'interior-supported-grid';
 const finite = (value) => typeof value === 'number' && Number.isFinite(value);
+const fitHinges = (fit) => fit.hinges ?? (fit.hinge ? [fit.hinge] : []);
 const area2 = (points) => points.reduce((sum, a, i) => {
   const b = points[(i + 1) % points.length];
   return sum + a[0] * b[1] - b[0] * a[1];
@@ -28,8 +29,8 @@ export function evaluatePlane(fit, point, clampHeight = true) {
   const x = (point[0] - fit.origin_px[0]) / fit.scale_px[0];
   const y = (point[1] - fit.origin_px[1]) / fit.scale_px[1];
   let height = fit.coefficients[0] + fit.coefficients[1] * x + fit.coefficients[2] * y;
-  if (fit.hinge) {
-    height += fit.coefficients[3] * Math.max(0, fit.hinge[0] * x + fit.hinge[1] * y - fit.hinge[2]);
+  for (const [i, hinge] of fitHinges(fit).entries()) {
+    height += fit.coefficients[3 + i] * Math.max(0, hinge[0] * x + hinge[1] * y - hinge[2]);
   }
   return clampHeight ? Math.max(fit.height_range[0], Math.min(fit.height_range[1], height)) : height;
 }
@@ -79,9 +80,9 @@ function splitPolygons(polygons, distance) {
   });
 }
 
-function hingeDistance(fit, point) {
-  return fit.hinge[0] * (point[0] - fit.origin_px[0]) / fit.scale_px[0] +
-    fit.hinge[1] * (point[1] - fit.origin_px[1]) / fit.scale_px[1] - fit.hinge[2];
+function hingeDistance(fit, point, hinge = fit.hinge) {
+  return hinge[0] * (point[0] - fit.origin_px[0]) / fit.scale_px[0] +
+    hinge[1] * (point[1] - fit.origin_px[1]) / fit.scale_px[1] - hinge[2];
 }
 
 function roofPieces(triangle, fit, bounds) {
@@ -109,7 +110,7 @@ function roofPieces(triangle, fit, bounds) {
     return pieces;
   }
   let pieces = [triangle];
-  if (fit.hinge) pieces = splitPolygons(pieces, (point) => hingeDistance(fit, point));
+  for (const hinge of fitHinges(fit)) pieces = splitPolygons(pieces, (point) => hingeDistance(fit, point, hinge));
   for (const height of fit.height_range) {
     pieces = splitPolygons(pieces, (point) => evaluatePlane(fit, point, false) - height);
   }
@@ -124,7 +125,7 @@ function roofPieces(triangle, fit, bounds) {
   return pieces;
 }
 
-function* roofTriangles(parts, fit, bounds) {
+export function* roofTriangles(parts, fit, bounds, maxPieces = MAX_ROOF_PIECES) {
   const groups = new Map();
   let count = 0;
   for (const rings of parts) {
@@ -139,7 +140,7 @@ function* roofTriangles(parts, fit, bounds) {
           for (let i = 1; i < piece.length - 1; i += 1) yield [piece[0], piece[i], piece[i + 1]];
           continue;
         }
-        if (++count > MAX_ROOF_PIECES) throw new Error('Building roof exceeds the coplanar tessellation work budget');
+        if (++count > maxPieces) throw new Error('Surface exceeds the coplanar tessellation work budget');
         const center = piece.reduce((sum, point) => [sum[0] + point[0] / piece.length, sum[1] + point[1] / piece.length], [0, 0]);
         const cell = gridCell(fit, center);
         const key = `${cell.ix}/${cell.iy}/${cell.tx >= cell.ty ? 1 : 0}`;
@@ -175,9 +176,9 @@ function roofNormal(fit, points, source, world) {
   if (height > fit.height_range[0] && height < fit.height_range[1]) {
     dx = fit.coefficients[1] / fit.scale_px[0];
     dy = fit.coefficients[2] / fit.scale_px[1];
-    if (fit.hinge && hingeDistance(fit, center) > 0) {
-      dx += fit.coefficients[3] * fit.hinge[0] / fit.scale_px[0];
-      dy += fit.coefficients[3] * fit.hinge[1] / fit.scale_px[1];
+    for (const [i, hinge] of fitHinges(fit).entries()) if (hingeDistance(fit, center, hinge) > 0) {
+      dx += fit.coefficients[3 + i] * hinge[0] / fit.scale_px[0];
+      dy += fit.coefficients[3 + i] * hinge[1] / fit.scale_px[1];
     }
   }
   return new Vector3(-dx * world.height_scale * (source.width - 1) / world.width, 1,
@@ -206,6 +207,9 @@ function validateFit(fit, roof = false) {
     Array.isArray(fit.height_range) && fit.height_range.length === 2 && fit.height_range.every(finite) &&
     fit.height_range[0] <= fit.height_range[1];
   if (!base) return false;
+  if (fit.architectural_fit && (!roof ||
+      !['robust-plane', 'continuous-two-plane', 'continuous-multi-plane'].includes(fit.architectural_fit.model) ||
+      fit.architectural_fit.architectural_fit || !validateFit(fit.architectural_fit, true))) return false;
   if (fit.model === GRID_MODEL) {
     const grid = fit.grid;
     return roof && grid && ['x', 'y'].every((axis) => Array.isArray(grid[axis]) && grid[axis].length >= 2 &&
@@ -214,8 +218,10 @@ function validateFit(fit, roof = false) {
       grid.heights.length === grid.x.length * grid.y.length &&
       grid.heights.every((value) => finite(value) && value >= fit.height_range[0] && value <= fit.height_range[1]);
   }
-  return Array.isArray(fit.coefficients) && fit.coefficients.length === (fit.hinge ? 4 : 3) && fit.coefficients.every(finite) &&
-    (!fit.hinge || (roof && Array.isArray(fit.hinge) && fit.hinge.length === 3 && fit.hinge.every(finite)));
+  if (fit.hinges && (!roof || fit.hinge || !Array.isArray(fit.hinges) || !fit.hinges.length || fit.hinges.length > 2)) return false;
+  const hinges = fitHinges(fit);
+  return Array.isArray(fit.coefficients) && fit.coefficients.length === 3 + hinges.length && fit.coefficients.every(finite) &&
+    (!hinges.length || roof && hinges.every((hinge) => Array.isArray(hinge) && hinge.length === 3 && hinge.every(finite)));
 }
 
 export function validateBuildingPayload(payload, manifest) {
@@ -325,15 +331,19 @@ export function createBuildingGeometry(payload, manifest, node) {
       const positive = area2(points) > 0;
       return positive === (i === 0) ? points : [...points].reverse();
     }));
-    for (const coordinates of roofTriangles(parts, roof, bounds)) {
-      if (Math.abs(area2(coordinates)) <= EPS) continue;
-      if (area2(coordinates) > 0) coordinates.reverse();
-      const heights = coordinates.map((point) => evaluatePlane(roof, point));
-      if (coordinates.some((point, vertex) => evaluatePlane(foundation, point) > heights[vertex] + EPS)) {
-        throw new Error(`Inverted building roof: ${building.id}`);
+    for (const originalTriangle of roofTriangles(parts, roof, bounds)) {
+      const pieces = displayRoof === roof ? [originalTriangle] : roofPieces(originalTriangle, displayRoof, bounds);
+      for (const piece of pieces) for (let i = 1; i < piece.length - 1; i += 1) {
+        const coordinates = [piece[0], piece[i], piece[i + 1]];
+        if (Math.abs(area2(coordinates)) <= EPS) continue;
+        if (area2(coordinates) > 0) coordinates.reverse();
+        const heights = coordinates.map((point) => evaluatePlane(roof, point));
+        if (coordinates.some((point, vertex) => evaluatePlane(foundation, point) > heights[vertex] + EPS)) {
+          throw new Error(`Inverted building roof: ${building.id}`);
+        }
+        triangle('roof', coordinates, heights, building.id, roof.model === GRID_MODEL
+          ? coordinates.map((point) => gridNormal(roof, point, source, world)) : roofNormal(roof, coordinates, source, world), foundation);
       }
-      triangle('roof', coordinates, heights, building.id, roof.model === GRID_MODEL
-        ? coordinates.map((point) => gridNormal(roof, point, source, world)) : roofNormal(roof, coordinates, source, world), foundation);
     }
     const edges = building.boundary_edges ?? parts.flatMap((rings) => rings.flatMap((ring) =>
       ring.map((a, i) => [a, ring[(i + 1) % ring.length]])));
@@ -368,8 +378,10 @@ export function createBuildingGeometry(payload, manifest, node) {
         }
         ticks = [...new Set(next)].sort((a, b) => a - b);
       }
-      if (roof.hinge) addCrossing((p) => hingeDistance(roof, p));
-      for (const fit of [roof, foundation]) {
+      for (const fit of new Set([roof, displayRoof])) {
+        for (const hinge of fitHinges(fit)) addCrossing((p) => hingeDistance(fit, p, hinge));
+      }
+      for (const fit of new Set([roof, displayRoof, foundation])) {
         for (const value of fit.height_range) addCrossing((p) => evaluatePlane(fit, p, false) - value);
       }
       const top = ticks.map((t) => [t, evaluatePlane(roof, point(t))]);

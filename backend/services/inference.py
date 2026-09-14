@@ -82,6 +82,7 @@ def run_depth_inference(image_path: Path, output_dir: Path, strategy: Optional[s
     from backend.services import dem as demsvc
     from backend.services import height_model, semantic_model
     from backend.services.scene_source import finite_number
+    from backend.services.source_identity import identify_rgb
 
     output_dir.mkdir(parents=True, exist_ok=True)
     mode = strategy or CURRENT_ACTIVE_STRATEGY
@@ -98,7 +99,8 @@ def run_depth_inference(image_path: Path, output_dir: Path, strategy: Optional[s
     measured_gsd = georef.get("gsd_m")
     if measured_gsd and gsd_m is not None and not np.isclose(measured_gsd, gsd_m, rtol=0.02, atol=0):
         raise ValueError("Supplied GSD disagrees with optical raster georeferencing")
-    gsd = measured_gsd or gsd_m
+    identity = identify_rgb(rgb_arr)
+    gsd = measured_gsd or gsd_m or (identity["gsd_m"] if identity else None)
 
     # --- 1. AGL -------------------------------------------------------------------------------------------
     agl: Optional[np.ndarray] = None
@@ -198,7 +200,9 @@ def run_depth_inference(image_path: Path, output_dir: Path, strategy: Optional[s
         "georeferenced": georef["georeferenced"],
         "crs": georef.get("crs"),
         "gsd_m": gsd,
-        "gsd_source": ("georeferencing" if measured_gsd else "uploader-declared") if gsd else None,
+        "gsd_source": ("georeferencing" if measured_gsd else "uploader-declared" if gsd_m is not None
+                       else identity["gsd_source"] if identity else None),
+        "source_identity": identity,
         "bounds_wgs84": georef.get("bounds_wgs84"),
         "elevation_stats": stats,
         "optical_file": "optical.png",

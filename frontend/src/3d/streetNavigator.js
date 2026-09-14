@@ -8,6 +8,7 @@ let onStateChange = () => {};
 let invalidate = () => {};
 let yaw = 0, pitch = 0, speed = 0;
 let lookChanged = false;
+let eventBindings;
 const keys = new Set();
 const velocity = new Vector3();
 const direction = new Vector3();
@@ -38,6 +39,9 @@ function updateLockUI(message) {
 }
 
 export function initStreetNavigator(cameraRef, controlsRef, canvasRef, stateChange, onInvalidate = () => {}) {
+  disposeStreetNavigator();
+  eventBindings = new AbortController();
+  const { signal } = eventBindings;
   camera = cameraRef;
   controls = controlsRef;
   canvas = canvasRef;
@@ -54,12 +58,12 @@ export function initStreetNavigator(cameraRef, controlsRef, canvasRef, stateChan
       keys.add(event.code);
       invalidate();
     }
-  });
+  }, { signal });
   window.addEventListener('keyup', (event) => {
     if (keys.delete(event.code)) invalidate();
-  });
-  window.addEventListener('blur', clearKeys);
-  document.addEventListener('visibilitychange', () => { if (document.hidden) clearKeys(); });
+  }, { signal });
+  window.addEventListener('blur', clearKeys, { signal });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) clearKeys(); }, { signal });
   canvas.addEventListener('click', () => {
     if (!streetMode || pointerLocked) return;
     if (!canvas.requestPointerLock) {
@@ -72,20 +76,35 @@ export function initStreetNavigator(cameraRef, controlsRef, canvasRef, stateChan
     } catch {
       updateLockUI('Pointer lock unavailable; use orbit mode');
     }
-  });
+  }, { signal });
   document.addEventListener('pointerlockchange', () => {
     pointerLocked = document.pointerLockElement === canvas;
     if (!pointerLocked) clearKeys();
     updateLockUI();
-  });
-  document.addEventListener('pointerlockerror', () => updateLockUI('Pointer lock denied; use WASD or orbit mode'));
+  }, { signal });
+  document.addEventListener('pointerlockerror', () => updateLockUI('Pointer lock denied; use WASD or orbit mode'), { signal });
   window.addEventListener('mousemove', (event) => {
     if (!streetMode || !pointerLocked) return;
     yaw -= event.movementX * 0.0022;
     pitch = MathUtils.clamp(pitch - event.movementY * 0.0022, -1.46, 1.46);
     lookChanged = true;
     invalidate();
-  });
+  }, { signal });
+}
+
+export function disposeStreetNavigator() {
+  disableStreetMode();
+  eventBindings?.abort();
+  eventBindings = null;
+  camera = null;
+  controls = null;
+  canvas = null;
+  keys.clear();
+  velocity.set(0, 0, 0);
+  speed = 0;
+  lookChanged = false;
+  invalidate = () => {};
+  onStateChange = () => {};
 }
 
 export function enableStreetMode() {

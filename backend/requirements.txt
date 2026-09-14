@@ -5,6 +5,7 @@ pillow>=11.0.0
 h5py>=3.12.0
 numpy>=2.0.0
 scipy>=1.14.0
+shapely>=2.0.7,<3        # Topology-preserving canopy outlines and clipped shell boundaries
 python-multipart>=0.0.20
 rasterio>=1.4.0          # GeoTIFF I/O + Copernicus GLO-30 DTM fetch (Linux/macOS wheels bundle GDAL)
 # --- height model (DepthWizard fine-tuned checkpoints) ---
