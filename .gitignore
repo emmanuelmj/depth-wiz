@@ -33,6 +33,9 @@ reports/
 *.h5
 *.hdf5
 *.npy
+*.glb
+*.obj
+data/exports/
 *.npz
 *.las
 *.laz

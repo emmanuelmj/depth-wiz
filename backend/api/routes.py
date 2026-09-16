@@ -1,9 +1,12 @@
 import math
 import json
+import logging
 import hashlib
 import shutil
 import uuid
 import numpy as np
+
+logger = logging.getLogger("depthwizard.routes")
 from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Query, status
@@ -389,9 +392,38 @@ def get_benchmarks():
 @router.get("/export/{scene_id}")
 def export_scene(scene_id: str):
     scene = scene_row(scene_id)
-    path = resolve_asset(scene["dsm_path"], required=True)
+    path = resolve_asset(scene.get("dsm_path"))
+    if not path or not path.is_file():
+        from backend.services.exporter import export_metric_geotiff
+        with open_source(scene_id) as src:
+            bounds = (
+                scene.get("bbox_min_x") or 72.5012,
+                scene.get("bbox_min_y") or 23.0114,
+                scene.get("bbox_max_x") or 72.5428,
+                scene.get("bbox_max_y") or 23.0456,
+            )
+            out_dir = DATA_ROOT / "dsm"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            target_file = out_dir / f"{scene_id}_dsm.tif"
+            export_metric_geotiff(str(target_file), src.surface, bounds, crs=scene.get("crs") or "EPSG:4326")
+            path = target_file
     return FileResponse(path, filename=f"{scene_id}_surface{path.suffix}",
                         media_type="image/tiff" if path.suffix.lower() in (".tif", ".tiff") else "application/octet-stream")
+
+
+@router.get("/export/{scene_id}/mesh")
+def export_scene_3d_mesh(scene_id: str, format: str = "glb"):
+    from backend.services.mesh_exporter import export_scene_mesh
+    target_format = format.lower().strip()
+    if target_format not in ("glb", "obj"):
+        raise HTTPException(400, "Supported mesh formats are 'glb' and 'obj'")
+    try:
+        path = export_scene_mesh(scene_id, target_format=target_format)
+    except Exception as exc:
+        logger.exception("Failed to export mesh for %s: %s", scene_id, exc)
+        raise HTTPException(500, f"Failed to generate 3D mesh: {exc}")
+    media = "model/gltf-binary" if target_format == "glb" else "model/obj"
+    return FileResponse(path, filename=f"{scene_id}_mesh.{target_format}", media_type=media)
 
 @router.post("/analyze-map")
 def analyze_map(file: UploadFile = File(...)):

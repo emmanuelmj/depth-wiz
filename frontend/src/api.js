@@ -101,3 +101,10 @@ export async function fetchSourceRaster(sceneId, { signal } = {}) {
   if (!response.ok) throw await responseError(response);
   return response.blob();
 }
+
+export async function fetchSceneMesh(sceneId, format = 'glb', { signal } = {}) {
+  const response = await fetch(`/api/export/${encodeURIComponent(sceneId)}/mesh?format=${encodeURIComponent(format)}`, { signal });
+  if (!response.ok) throw await responseError(response);
+  return response.blob();
+}
+

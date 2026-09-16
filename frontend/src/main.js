@@ -16,7 +16,7 @@ import { setupLayerControls } from './hud/layers.js';
 import { setupWorkspacePanel } from './hud/workspacePanel.js';
 import { describeInspection, showInspectorBadge, showInspectorError, hideInspectorBadge } from './hud/inspector.js';
 import { renderElevationProfile, closeTransectDrawer } from './chart/profileChart.js';
-import { fetchScenes, fetchSceneDetails, inspectPoint, fetchTransect, fetchBenchmarks, fetchSourceRaster, uploadTile } from './api.js';
+import { fetchScenes, fetchSceneDetails, inspectPoint, fetchTransect, fetchBenchmarks, fetchSourceRaster, fetchSceneMesh, uploadTile } from './api.js';
 import { FrameMetrics, TimestampSampler, RenderTelemetry, diagnosticMessage } from './telemetry.js';
 
 const query = new URLSearchParams(location.search);
@@ -45,7 +45,7 @@ let activeSceneData = null;
 let requestedSceneId = query.get('scene') || 'dc-03-26';
 let source = null;
 let loadGeneration = 0;
-let sceneAbort, inspectAbort, transectAbort, uploadAbort, catalogueAbort, exportAbort, benchmarkAbort;
+let sceneAbort, inspectAbort, transectAbort, uploadAbort, catalogueAbort, exportAbort, meshExportAbort, benchmarkAbort;
 let raf = 0;
 let rendering = false;
 let dirty = true;
@@ -417,6 +417,7 @@ async function loadScene(sceneOrId, { preserveUpload = false } = {}) {
   inspectAbort?.abort();
   transectAbort?.abort();
   exportAbort?.abort();
+  meshExportAbort?.abort();
   sceneAbort = new AbortController();
   const abort = sceneAbort;
   cancelProfile('Scene changed');
@@ -523,6 +524,7 @@ function resetSceneUI(name) {
   text('scene-scale-summary', '');
   text('canopy-coverage-summary', '');
   text('export-source-status', '');
+  text('export-mesh-status', '');
   text('surface-data-legend', '');
   element('surface-data-legend').hidden = true;
   element('layer-canopy').disabled = true;
@@ -581,6 +583,8 @@ function updateGeometryControls(stats = getTerrainStats()) {
   element('building-crisp-toggle').disabled = blocked || !stats.meshedBuildings;
   element('ground-imagery-toggle').disabled = blocked || representation !== 'canopy';
   element('btn-export-source').disabled = !ready || Boolean(exportAbort);
+  const btnExportMesh = element('btn-export-mesh');
+  if (btnExportMesh) btnExportMesh.disabled = !ready || Boolean(meshExportAbort);
 }
 
 function updateSceneUI(manifest) {
@@ -834,6 +838,8 @@ function setupUIEvents() {
   });
   on(element('btn-sample-transect'), 'click', sampleTransect);
   on(element('btn-export-source'), 'click', downloadSourceRaster);
+  const btnExportMesh = element('btn-export-mesh');
+  if (btnExportMesh) on(btnExportMesh, 'click', downloadMesh);
   on(element('btn-reset-default-scene'), 'click', () => void loadScene('dc-03-26').catch(() => {}));
   on(element('btn-retry-scene'), 'click', () => void loadScene(requestedSceneId).catch(() => {}));
   on(element('btn-view-source'), 'click', () => {
@@ -897,6 +903,31 @@ async function downloadSourceRaster() {
     logError('source-export', error);
   } finally {
     if (exportAbort === abort) exportAbort = null;
+    updateGeometryControls();
+  }
+}
+
+async function downloadMesh() {
+  if (!ready || !activeSceneData || meshExportAbort) return;
+  meshExportAbort = new AbortController();
+  const abort = meshExportAbort, id = activeSceneData.id;
+  updateGeometryControls();
+  text('export-mesh-status', 'Generating 3D binary glTF (.glb)...');
+  try {
+    const blob = await fetchSceneMesh(id, 'glb', { signal: abort.signal });
+    if (abort.signal.aborted) return;
+    const url = URL.createObjectURL(blob), anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `${id}_mesh.glb`;
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    text('export-mesh-status', '3D glTF (.glb) exported successfully.');
+  } catch (error) {
+    if (error.name === 'AbortError') return;
+    text('export-mesh-status', `Export failed: ${error.message}`);
+    logError('mesh-export', error);
+  } finally {
+    if (meshExportAbort === abort) meshExportAbort = null;
     updateGeometryControls();
   }
 }
@@ -1480,6 +1511,7 @@ function disposeApp() {
   uploadAbort?.abort();
   catalogueAbort?.abort();
   exportAbort?.abort();
+  meshExportAbort?.abort();
   benchmarkAbort?.abort();
   resizeObserver?.disconnect();
   workspacePanel?.dispose();
