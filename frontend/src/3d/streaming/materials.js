@@ -4,7 +4,7 @@ import {
   Vector2,
 } from 'three/webgpu';
 import {
-  texture, uv, uniform, positionLocal, normalWorldGeometry,
+  texture, uv, uniform, positionLocal, normalWorld,
   vec2, vec3, mix, clamp, smoothstep, acos, vertexColor,
 } from 'three/tsl';
 
@@ -118,10 +118,10 @@ export class TerrainMaterials {
     const scale = uniform(manifest.world.height_scale);
     const range = uniform(new Vector2(...(manifest.display_height_range ?? manifest.height_range)));
     const predictionRange = uniform(new Vector2(...(manifest.prediction?.height_range ?? manifest.height_range)));
-    const nativeHeight = height.sample(texUV).level(0).r;
+    const nativeHeight = height.level(0).r;
     // Sample in the vertex stage once. Fragment texture resampling would colour
     // a different bilinear surface than the actual triangulated geometry.
-    const renderedHeight = nativeHeight.toVarying('vTerrainNativeHeight');
+    const renderedHeight = nativeHeight.varying('vTerrainNativeHeight');
     material.positionNode = vec3(positionLocal.x,
       mode === 'prediction' ? 0 : nativeHeight.sub(offset).mul(scale), positionLocal.z);
     if (mode !== 'prediction') material.maskNode = coverage.r.lessThan(0.5);
@@ -135,7 +135,7 @@ export class TerrainMaterials {
     } else if (mode === 'heatmap') {
       material.colorNode = ramp(clamp(renderedHeight.sub(range.x).div(range.y.sub(range.x).max(0.000001)), 0, 1));
     } else if (mode === 'slope') {
-      material.colorNode = ramp(acos(clamp(normalWorldGeometry.y, 0, 1)).div(Math.PI / 2));
+      material.colorNode = ramp(acos(clamp(normalWorld.y, 0, 1)).div(Math.PI / 2));
     } else if (mode === 'shaded') {
       material.colorNode = vec3(0.52, 0.62, 0.69);
     } else {

@@ -2,7 +2,7 @@ import {
   Mesh, MeshBasicNodeMaterial, MeshStandardNodeMaterial, DoubleSide, Group, Vector2, Vector3, Box3, Raycaster,
   DataTexture, RGBAFormat, SRGBColorSpace,
 } from 'three/webgpu';
-import { attribute, normalWorld, normalWorldGeometry, texture, uniform, vec3, clamp, acos, mix, smoothstep } from 'three/tsl';
+import { attribute, normalWorld, texture, uniform, vec3, clamp, acos, mix, smoothstep } from 'three/tsl';
 import { ramp } from './materials.js';
 import { connectedGeometry, LEGACY_ENCODING, trianglePatchCount, validateConnected } from './canopyGeometry.js';
 
@@ -84,7 +84,7 @@ export class CanopyMaterials {
       const size = uniform(new Vector2(258, 258)), hasOptical = uniform(0);
       const imageUV = attribute('sourceUV', 'vec2').sub(offset).div(extent).mul(size.sub(3)).add(1.5).div(size);
       const optical = texture(this.placeholder, imageUV);
-      const nativeHeight = attribute('nativeHeight', 'float').toVarying('vCanopyNativeHeight');
+      const nativeHeight = attribute('nativeHeight', 'float').varying('vCanopyNativeHeight');
       if (mode === 'heatmap') {
         material.colorNode = ramp(clamp(nativeHeight.sub(range.x).div(range.y.sub(range.x).max(1e-6)), 0, 1));
       } else if (mode === 'slope') {
@@ -97,7 +97,7 @@ export class CanopyMaterials {
         material.colorNode = vec3(0.29, 0.38, 0.28);
       } else {
         const topProjection = mode === 'optical'
-          ? hasOptical.mul(smoothstep(0.35, 0.75, clamp(normalWorldGeometry.y, 0, 1))) : 0;
+          ? hasOptical.mul(smoothstep(0.35, 0.75, clamp(normalWorld.y, 0, 1))) : 0;
         material.colorNode = mix(attribute('sampleColor', 'vec3'), optical.rgb, topProjection);
       }
       material.userData.bind = (tile) => {

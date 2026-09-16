@@ -1,5 +1,5 @@
 import { DoubleSide, Float32BufferAttribute, Mesh, MeshBasicNodeMaterial, MeshStandardNodeMaterial, Raycaster, Vector2 } from 'three/webgpu';
-import { acos, attribute, clamp, mix, normalWorldGeometry, smoothstep, texture, uniform, uv, vec2, vec3 } from 'three/tsl';
+import { acos, attribute, clamp, mix, normalWorld, smoothstep, texture, uniform, uv, vec2, vec3 } from 'three/tsl';
 import { heightTexture, ramp } from './materials.js';
 import { intersectTile } from './picking.js';
 import { sourceMaskAt } from './sourceMask.js';
@@ -31,19 +31,19 @@ export class CanopySurfaceMaterials {
       const optical = texture(this.defaults.color, localUV.mul(colorSize.sub(3)).add(1.5).div(colorSize));
       const range = uniform(new Vector2(...(this.manifest.display_height_range ?? this.manifest.height_range)));
       const threshold = uniform(this.manifest.source.reconstruction?.trees?.geometry_parameters?.upper_surface ? 0.1 : 0.75);
-      const rendered = attribute('nativeHeight', 'float').toVarying('vCanopySurfaceHeight');
+      const rendered = attribute('nativeHeight', 'float').varying('vCanopySurfaceHeight');
       if (!shell) material.maskNode = support.r.greaterThan(threshold);
       if (mode === 'heatmap') {
         material.colorNode = ramp(clamp(rendered.sub(range.x).div(range.y.sub(range.x).max(1e-6)), 0, 1));
       } else if (mode === 'slope') {
-        material.colorNode = ramp(acos(clamp(normalWorldGeometry.y.abs(), 0, 1)).div(Math.PI / 2));
+        material.colorNode = ramp(acos(clamp(normalWorld.y.abs(), 0, 1)).div(Math.PI / 2));
       } else if (mode === 'canopy') {
         material.colorNode = vec3(0.2, 0.43, 0.25);
       } else if (mode === 'shaded' || mode === 'wireframe') {
         material.colorNode = vec3(0.29, 0.38, 0.28);
       } else {
         material.colorNode = mix(vec3(0.17, 0.22, 0.14), optical.rgb,
-          smoothstep(0, 0.55, clamp(normalWorldGeometry.y, 0, 1)));
+          smoothstep(0, 0.55, clamp(normalWorld.y, 0, 1)));
       }
       material.userData.bind = (tile) => {
         support.value = tile.canopySupport.texture;

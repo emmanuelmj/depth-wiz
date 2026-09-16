@@ -48,8 +48,17 @@ app.add_middleware(RequestLimitsMiddleware)
 
 # Static directory mounting
 BASE_DIR = Path(__file__).resolve().parent
-STATIC_DIR = BASE_DIR / "static"
-DATA_DIR = BASE_DIR.parent / "data"
+if getattr(sys, "frozen", False):
+    EXE_DIR = Path(sys.executable).resolve().parent
+    MEI_DIR = Path(getattr(sys, "_MEIPASS", EXE_DIR))
+    DATA_DIR = EXE_DIR / "data" if (EXE_DIR / "data").exists() else MEI_DIR / "data"
+    STATIC_DIR = MEI_DIR / "backend" / "static" if (MEI_DIR / "backend" / "static").exists() else BASE_DIR / "static"
+    FRONTEND_DIST = MEI_DIR / "frontend" / "dist" if (MEI_DIR / "frontend" / "dist").is_dir() else EXE_DIR / "frontend" / "dist"
+else:
+    APP_ROOT = BASE_DIR.parent
+    STATIC_DIR = BASE_DIR / "static"
+    DATA_DIR = APP_ROOT / "data"
+    FRONTEND_DIST = APP_ROOT / "frontend" / "dist"
 
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -62,6 +71,11 @@ app.include_router(router)
 app.include_router(streaming_router)
 app.include_router(telemetry_router)
 
+# Mount production frontend if built
+if FRONTEND_DIST.is_dir():
+    app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run("backend.main:app", host="127.0.0.1", port=8010, reload=True)
+
