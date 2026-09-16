@@ -313,6 +313,77 @@ function resetCamera() {
   invalidate();
 }
 
+let cinematicTourActive = false;
+let tourCurve = null;
+let tourTargetCurve = null;
+let tourStartTime = 0;
+const tourDurationMs = 24000;
+
+function startCinematicTour() {
+  if (cinematicTourActive) {
+    stopCinematicTour();
+    return;
+  }
+  if (!controls || !getTerrainState().ready) return;
+  stopNavigation();
+  cancelProfile('Tour started');
+  const bounds = getTerrainBounds();
+  const span = Math.max(bounds.width, bounds.depth);
+  const centerY = (bounds.minY + bounds.maxY) / 2;
+  const H = Math.max(bounds.maxY, 10);
+
+  const waypoints = [
+    new THREE.Vector3(0, H + span * 0.75, span * 0.8),
+    new THREE.Vector3(span * 0.42, H + span * 0.28, span * 0.42),
+    new THREE.Vector3(span * 0.15, H * 0.5 + span * 0.12, -span * 0.35),
+    new THREE.Vector3(-span * 0.45, H + span * 0.3, -span * 0.1),
+    new THREE.Vector3(-span * 0.25, H + span * 0.55, span * 0.65),
+    new THREE.Vector3(0, H + span * 0.75, span * 0.8),
+  ];
+
+  const targetWaypoints = [
+    new THREE.Vector3(0, centerY, 0),
+    new THREE.Vector3(span * 0.05, centerY, span * 0.05),
+    new THREE.Vector3(0, centerY + span * 0.05, 0),
+    new THREE.Vector3(span * 0.05, centerY, 0),
+    new THREE.Vector3(0, centerY, 0),
+    new THREE.Vector3(0, centerY, 0),
+  ];
+
+  tourCurve = new THREE.CatmullRomCurve3(waypoints, false, 'catmullrom', 0.5);
+  tourTargetCurve = new THREE.CatmullRomCurve3(targetWaypoints, false, 'catmullrom', 0.5);
+  tourStartTime = performance.now();
+  cinematicTourActive = true;
+  controls.enabled = false;
+  text('btn-cinematic-tour', '⏹ Stop Tour');
+  invalidate();
+}
+
+function stopCinematicTour() {
+  if (!cinematicTourActive) return;
+  cinematicTourActive = false;
+  controls.enabled = true;
+  text('btn-cinematic-tour', '✨ Cinematic Tour');
+  invalidate();
+}
+
+function updateCinematicTour(simulationDelta) {
+  if (!cinematicTourActive || !tourCurve) return false;
+  const elapsed = performance.now() - tourStartTime;
+  const t = elapsed / tourDurationMs;
+  if (t >= 1.0) {
+    stopCinematicTour();
+    return true;
+  }
+  const pos = tourCurve.getPoint(t);
+  const target = tourTargetCurve.getPoint(t);
+  camera.position.copy(pos);
+  controls.target.copy(target);
+  camera.lookAt(target);
+  invalidate();
+  return true;
+}
+
 function updatePredictionCamera() {
   if (!controls || !getTerrainState().ready) return;
   const active = layer === 'prediction';
@@ -402,6 +473,7 @@ function focusTree() {
 }
 
 function stopNavigation() {
+  stopCinematicTour();
   if (getIsFlying()) toggleFlight(camera, controls, updateFlightUI);
   if (getIsStreetMode()) disableStreetMode();
 }
@@ -830,6 +902,8 @@ function setupUIEvents() {
     workspacePanel.closeOverlay();
   });
   on(element('btn-reset-cam'), 'click', () => { cancelProfile('View reset'); resetCamera(); });
+  const btnCinematicTour = element('btn-cinematic-tour');
+  if (btnCinematicTour) on(btnCinematicTour, 'click', startCinematicTour);
   on(element('btn-focus-building'), 'click', focusBuilding);
   on(element('btn-focus-tree'), 'click', focusTree);
   on(element('btn-close-drawer'), 'click', () => {
@@ -1254,6 +1328,8 @@ function renderLoop(time) {
     if (profileRun && !profileRun.finishing) {
       updateProfileCamera();
       changed = true;
+    } else if (cinematicTourActive) {
+      changed = updateCinematicTour(simulationDelta);
     } else if (getIsStreetMode()) {
       changed = updateStreetNavigator(simulationDelta);
     } else if (getIsFlying()) {
@@ -1563,6 +1639,8 @@ window.__depthwizard = {
   getCrownCandidates,
   getTerrainHeight,
   pickTerrainRay,
+  startCinematicTour,
+  stopCinematicTour,
 };
 
 function start() {
