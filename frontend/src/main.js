@@ -1088,6 +1088,16 @@ function setupBenchmarkModal() {
       logError('benchmarks', error);
     }
   });
+  const updateAccuracyCard = (sm) => {
+    if (!sm) return;
+    if (element('metric-rmse') && finite(sm.overall_rmse_m)) text('metric-rmse', `${sm.overall_rmse_m.toFixed(2)} m`);
+    if (element('metric-mae') && finite(sm.overall_mae_m)) text('metric-mae', `${sm.overall_mae_m.toFixed(2)} m`);
+    if (element('metric-pearson') && finite(sm.overall_pearson_r)) text('metric-pearson', sm.overall_pearson_r.toFixed(3));
+    if (element('metric-within3m') && finite(sm.within_3m)) text('metric-within3m', `${(sm.within_3m * 100).toFixed(1)}%`);
+    if (element('accuracy-run-badge') && sm.run) text('accuracy-run-badge', sm.run);
+  };
+  void fetchBenchmarks().then((data) => updateAccuracyCard(data?.summary_metrics)).catch(() => {});
+
   on(element('btn-close-modal'), 'click', closeModal);
   on(modal, 'click', (event) => { if (event.target === modal) closeModal(); });
   on(modal, 'cancel', (event) => { event.preventDefault(); closeModal(); });
