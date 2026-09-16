@@ -108,3 +108,15 @@ export async function fetchSceneMesh(sceneId, format = 'glb', { signal } = {}) {
   return response.blob();
 }
 
+export async function calibrateGCP(sceneId, file, { signal } = {}) {
+  const formData = new FormData();
+  formData.append('file', file);
+  const response = await fetch(`/api/scenes/${encodeURIComponent(sceneId)}/calibrate/gcp`, {
+    method: 'POST',
+    body: formData,
+    signal,
+  });
+  if (!response.ok) throw await responseError(response);
+  return response.json();
+}
+

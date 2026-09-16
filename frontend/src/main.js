@@ -16,7 +16,7 @@ import { setupLayerControls } from './hud/layers.js';
 import { setupWorkspacePanel } from './hud/workspacePanel.js';
 import { describeInspection, showInspectorBadge, showInspectorError, hideInspectorBadge } from './hud/inspector.js';
 import { renderElevationProfile, closeTransectDrawer } from './chart/profileChart.js';
-import { fetchScenes, fetchSceneDetails, inspectPoint, fetchTransect, fetchBenchmarks, fetchSourceRaster, fetchSceneMesh, uploadTile } from './api.js';
+import { fetchScenes, fetchSceneDetails, inspectPoint, fetchTransect, fetchBenchmarks, fetchSourceRaster, fetchSceneMesh, calibrateGCP, uploadTile } from './api.js';
 import { FrameMetrics, TimestampSampler, RenderTelemetry, diagnosticMessage } from './telemetry.js';
 
 const query = new URLSearchParams(location.search);
@@ -928,6 +928,7 @@ function setupUIEvents() {
   on(element('btn-export-telemetry'), 'click', exportTelemetry);
   setupBenchmarkModal();
   setupUploadZone();
+  setupGCPCalibration();
   on(element('saved-scene-select'), 'change', (event) => {
     if (event.target.value) void loadScene(event.target.value).catch(() => {});
   });
@@ -1180,6 +1181,36 @@ function setupBenchmarkModal() {
     if (event.key === 'Escape') {
       event.preventDefault();
       closeModal();
+    }
+  });
+}
+
+function setupGCPCalibration() {
+  const fileInput = element('gcp-file-input');
+  const uploadBtn = element('btn-upload-gcp');
+  if (!uploadBtn || !fileInput) return;
+
+  on(uploadBtn, 'click', () => fileInput.click());
+  on(fileInput, 'change', async () => {
+    const file = fileInput.files?.[0];
+    if (!file || !activeSceneData) return;
+    text('gcp-status', `Calibrating with ${file.name}...`);
+    uploadBtn.disabled = true;
+    try {
+      const res = await calibrateGCP(activeSceneData.id, file);
+      text('gcp-status', `Calibration completed (${res.gcp_count} points).`);
+      const card = element('gcp-results-card');
+      if (card) card.style.display = 'block';
+      text('gcp-fit-scale', res.fitted_scale);
+      text('gcp-fit-offset', res.fitted_offset_m);
+      text('gcp-fit-rmse', res.residual_rmse_m);
+      text('gcp-fit-count', res.gcp_count);
+    } catch (err) {
+      text('gcp-status', `Calibration failed: ${err.message}`);
+      logError('gcp-calibration', err);
+    } finally {
+      uploadBtn.disabled = false;
+      fileInput.value = '';
     }
   });
 }

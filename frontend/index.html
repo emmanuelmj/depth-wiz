@@ -271,6 +271,21 @@
               </div>
               <button id="btn-open-benchmarks" class="btn-secondary full-width">Full Dataset Stratified Validation</button>
               <p class="diagnostic-note">Held-out official benchmark subsets with stratified gold evaluation.</p>
+
+              <div class="control-group" style="margin-top: 14px; border-top: 1px solid rgba(255, 255, 255, 0.08); padding-top: 12px;">
+                <h3 class="section-title">GCP Survey Calibration</h3>
+                <p class="panel-copy">Upload field-surveyed Ground Control Points (.csv) to calibrate affine elevation scaling (x, y, z or lat, lon, z).</p>
+                <input type="file" id="gcp-file-input" accept=".csv,.txt" style="display: none;" />
+                <button id="btn-upload-gcp" class="btn-secondary full-width">Upload Survey GCPs (CSV)</button>
+                <p id="gcp-status" class="diagnostic-note" role="status"></p>
+                <div id="gcp-results-card" style="display: none; background: rgba(16, 24, 39, 0.7); border: 1px solid rgba(52, 211, 153, 0.3); border-radius: 6px; padding: 8px; margin-top: 6px;">
+                  <div style="font-size: 11px; font-weight: 600; color: #34d399; margin-bottom: 4px;">GCP Fit Results</div>
+                  <div style="font-size: 11px; color: #e2e8f0; line-height: 1.5;">
+                    <div>Scale: <span id="gcp-fit-scale" style="font-weight: bold;">--</span> | Offset: <span id="gcp-fit-offset" style="font-weight: bold;">--</span> m</div>
+                    <div>Residual RMSE: <span id="gcp-fit-rmse" style="color: #38bdf8; font-weight: bold;">--</span> m (<span id="gcp-fit-count">0</span> points)</div>
+                  </div>
+                </div>
+              </div>
             </div>
             <details class="panel-details">
               <summary>Reconstruction evidence</summary>

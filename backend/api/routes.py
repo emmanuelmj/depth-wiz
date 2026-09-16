@@ -425,6 +425,86 @@ def export_scene_3d_mesh(scene_id: str, format: str = "glb"):
     media = "model/gltf-binary" if target_format == "glb" else "model/obj"
     return FileResponse(path, filename=f"{scene_id}_mesh.{target_format}", media_type=media)
 
+
+@router.post("/scenes/{scene_id}/calibrate/gcp")
+async def calibrate_gcp(scene_id: str, file: UploadFile = File(...)):
+    """Accepts CSV file of GCP ground survey points (pixel_x, pixel_y, elevation or lat, lon, elevation) and performs least-squares refitting."""
+    from backend.services.calibrator import gcp_refit
+    import csv
+    import io
+
+    scene = scene_row(scene_id)
+    content = await file.read()
+    text = content.decode("utf-8", errors="replace")
+    reader = csv.reader(io.StringIO(text))
+    rows = [r for r in reader if r and not r[0].strip().startswith("#")]
+    if not rows:
+        raise HTTPException(400, "Empty GCP file")
+
+    header = [c.strip().lower() for c in rows[0]]
+    data_rows = rows[1:] if any(h in header for h in ("x", "y", "z", "pixel_x", "pixel_y", "elevation", "lat", "lon")) else rows
+
+    points = []
+    heights = []
+
+    with open_source(scene_id) as src:
+        H, W = src.surface.shape[:2]
+        bbox_min_x = scene.get("bbox_min_x")
+        bbox_max_x = scene.get("bbox_max_x")
+        bbox_min_y = scene.get("bbox_min_y")
+        bbox_max_y = scene.get("bbox_max_y")
+
+        for row in data_rows:
+            if len(row) < 3:
+                continue
+            try:
+                v1, v2, v3 = float(row[0]), float(row[1]), float(row[2])
+            except ValueError:
+                continue
+
+            # Detect whether inputs are lat/lon or pixel coordinates
+            if bbox_min_x and bbox_max_x and bbox_min_y and bbox_max_y and -180 <= v1 <= 180 and -90 <= v2 <= 90:
+                lon, lat = (v1, v2) if bbox_min_x <= v1 <= bbox_max_x else (v2, v1)
+                px = (lon - bbox_min_x) / (bbox_max_x - bbox_min_x) * W
+                py = (bbox_max_y - lat) / (bbox_max_y - bbox_min_y) * H
+            else:
+                px, py = v1, v2
+
+            points.append((float(px), float(py)))
+            heights.append(float(v3))
+
+        if not points:
+            raise HTTPException(400, "No valid GCP coordinate rows could be parsed. Expected format: x, y, elevation")
+
+        slope, intercept, recalibrated = gcp_refit(src.surface, points, heights)
+
+        residuals = []
+        for (px, py), true_h in zip(points, heights):
+            ix = int(np.clip(round(px), 0, W - 1))
+            iy = int(np.clip(round(py), 0, H - 1))
+            pred_h = float(recalibrated[iy, ix])
+            residuals.append({
+                "pixel": [ix, iy],
+                "measured_elevation_m": true_h,
+                "recalibrated_elevation_m": round(pred_h, 3),
+                "residual_error_m": round(abs(pred_h - true_h), 3),
+            })
+
+        res_vals = [r["residual_error_m"] for r in residuals]
+        rmse = float(np.sqrt(np.mean(np.square(res_vals)))) if res_vals else 0.0
+        mae = float(np.mean(res_vals)) if res_vals else 0.0
+
+        return {
+            "scene_id": scene_id,
+            "gcp_count": len(points),
+            "fitted_scale": round(float(slope), 4),
+            "fitted_offset_m": round(float(intercept), 3),
+            "residual_rmse_m": round(rmse, 3),
+            "residual_mae_m": round(mae, 3),
+            "points": residuals,
+        }
+
+
 @router.post("/analyze-map")
 def analyze_map(file: UploadFile = File(...)):
     raise HTTPException(410, "Legacy synthetic city analysis is retired; use scene stream objects.json tiles")
